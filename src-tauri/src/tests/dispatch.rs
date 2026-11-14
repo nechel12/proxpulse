@@ -1,8 +1,8 @@
 use crate::commands::dispatch::{
-    abort_connections, handle_http, handle_socks5, http_auth_ok, is_self_literal, is_self_upstream,
-    is_self_upstream_async, parse_socks_auth, parse_target, pick_order, plan_upstreams, pool_items,
-    read_pool_file, store_pool, upstream_from_item, write_pool_file, DispatchItem, DispatchOptions,
-    DispatchPoolItem,
+    abort_connections, handle_http, handle_socks5, http_auth_ok, is_listener_port, is_self_literal,
+    is_self_upstream, is_self_upstream_async, parse_socks_auth, parse_target, pick_order,
+    plan_upstreams, pool_items, read_pool_file, start_proxy_inner, store_pool, take_upstreams,
+    upstream_from_item, write_pool_file, DispatchItem, DispatchOptions, DispatchPoolItem,
 };
 use crate::transport::Upstream;
 use crate::*;
@@ -93,6 +93,48 @@ async fn self_loop_hostname_check_is_port_scoped() {
     let up = mk_upstream("localhost", 1080);
     assert!(is_self_upstream_async(&up, 1080, &cache).await);
     assert!(!is_self_upstream_async(&up, 1081, &cache).await);
+}
+
+#[tokio::test]
+async fn self_upstreams_do_not_hide_candidates_beyond_the_attempt_limit() {
+    let st = DispatchState::default();
+    let port = 31_080;
+    *st.inner.port.lock().await = port;
+    let mut pool: Vec<Upstream> = (1..=9)
+        .map(|n| mk_upstream(&format!("127.0.0.{n}"), port))
+        .collect();
+    pool.extend((1..=6).map(|n| mk_upstream(&format!("192.0.2.{n}"), 8080)));
+    *st.inner.pool.lock().await = pool;
+
+    let selected = take_upstreams(&st.inner, "example.com").await;
+    assert_eq!(
+        hosts(&selected),
+        vec![
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "192.0.2.4",
+            "192.0.2.5"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_start_does_not_register_its_listener() {
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let st = DispatchState::default();
+    *st.inner.pool.lock().await = vec![mk_upstream("127.0.0.1", port)];
+
+    let error = start_proxy_inner(&st.inner, port, "round-robin".into(), "both".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error, "pool contains only the local listener");
+    assert!(!st.inner.running.load(Ordering::SeqCst));
+    assert_eq!(*st.inner.port.lock().await, 1080);
+    assert!(!is_listener_port(port));
+    assert!(st.inner.handle.lock().await.is_none());
 }
 
 #[tokio::test]

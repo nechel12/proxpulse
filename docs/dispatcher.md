@@ -32,6 +32,8 @@ start:
   carts do not jump between exit IPs.
 - An upstream that fails to connect is paused for a minute (the **Paused**
   counter) unless no other is left.
+- Entries pointing back to any running dispatcher are skipped without counting
+  toward the five connection attempts.
 - **Login** — local clients must authenticate: HTTP `Proxy-Authorization:
   Basic` (the browser asks) or SOCKS5 username/password.
 

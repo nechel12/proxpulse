@@ -102,6 +102,9 @@ All notable changes to ProxPulse. The format follows
 
 ### Fixed
 
+- A failed dispatcher start no longer leaves its unused port registered as a
+  listener. Self-upstreams are skipped before the five-attempt limit, so local
+  entries cannot hide every working proxy that follows them.
 - The ping graph under the toolbar shows its tooltip.
 - A pool, history, schedule or preferences file that cannot be saved (a full
   disk, a read-only folder) is reported in the status line and the error

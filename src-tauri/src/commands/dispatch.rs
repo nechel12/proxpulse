@@ -418,7 +418,8 @@ pub(crate) fn plan_upstreams(
     order.into_iter().map(|i| pool[i].clone()).collect()
 }
 
-async fn take_upstreams(st: &Arc<DispatchInner>, host: &str) -> Vec<Upstream> {
+/// Apply the attempt limit only after local self-upstreams are removed.
+pub(crate) async fn take_upstreams(st: &Arc<DispatchInner>, host: &str) -> Vec<Upstream> {
     let port = *st.port.lock().await;
     let mode = st.mode.lock().await.clone();
     let countries = st.options.lock().await.countries.clone();
@@ -439,6 +440,7 @@ async fn take_upstreams(st: &Arc<DispatchInner>, host: &str) -> Vec<Upstream> {
         if pool.is_empty() {
             return vec![];
         }
+        let candidate_limit = pool.len();
         plan_upstreams(
             &pool,
             &mode,
@@ -446,7 +448,7 @@ async fn take_upstreams(st: &Arc<DispatchInner>, host: &str) -> Vec<Upstream> {
             &countries,
             &cooling,
             sticky.as_deref(),
-            MAX_UPSTREAM_ATTEMPTS + 4,
+            candidate_limit,
         )
     };
     let mut out = Vec::new();
@@ -1307,8 +1309,6 @@ async fn start_proxy_locked(
             Err(e) => return Err(format!("bind 127.0.0.1:{req_port}: {e}")),
         }
     };
-    *inner.port.lock().await = port;
-    set_listener_port(port, true);
     {
         let mut pool = inner.pool.lock().await;
         pool.retain(|u| !is_self_upstream(u, port));
@@ -1326,6 +1326,8 @@ async fn start_proxy_locked(
         _ => "http+socks5",
     }
     .to_string();
+    *inner.port.lock().await = port;
+    set_listener_port(port, true);
     let inner_c = inner.clone();
     let h = tokio::spawn(async move {
         run_server(tcp, inner_c).await;
