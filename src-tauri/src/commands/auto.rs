@@ -494,7 +494,7 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
     // without fetching subscriptions and checking the whole pool again.
     if auto.offline.load(Ordering::SeqCst) > 0 {
         let cfg = pool_check_config(&settings.check).sanitized();
-        if !direct_reachable(&cfg.test_url, cfg.timeout()).await {
+        if !direct_reachable(&cfg.test_url, cfg.timeout(), cfg.judge_mode).await {
             emit_auto_status(app, pool, "offline", 0, pool_now.len(), None, None);
             return AutoOutcome::Offline;
         }
@@ -575,7 +575,9 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
             // example right after waking from sleep), not that the whole pool
             // died. Without direct access to the check server the results say
             // nothing about the proxies, so the pool is left untouched.
-            if !results.iter().any(|r| r.alive) && !direct_reachable(&test_url, timeout).await {
+            if !results.iter().any(|r| r.alive)
+                && !direct_reachable(&test_url, timeout, settings.check.judge_mode).await
+            {
                 emit_auto_status(app, pool, "offline", 0, total, None, None);
                 return AutoOutcome::Offline;
             }

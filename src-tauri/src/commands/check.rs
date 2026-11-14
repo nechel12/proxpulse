@@ -1041,7 +1041,7 @@ pub(crate) async fn check_proxies(
     if !stopped
         && !results.is_empty()
         && !results.iter().any(|r| r.alive)
-        && !direct_reachable(&probe.test_url, probe.timeout()).await
+        && !direct_reachable(&probe.test_url, probe.timeout(), probe.judge_mode).await
     {
         let _ = on_result.send(CheckEvent::Unreachable);
     } else {
@@ -1060,13 +1060,25 @@ pub(crate) fn check_busy(state: State<'_, CheckState>) -> bool {
     state.busy.load(Ordering::SeqCst)
 }
 
-/// Whether the check server answers without a proxy. Tells "every proxy is
-/// dead" apart from "this machine is offline".
-pub(crate) async fn direct_reachable(test_url: &str, timeout: Duration) -> bool {
+/// Whether the check server gives its expected answer without a proxy.
+/// Tells "every proxy is dead" apart from "this machine or target is offline".
+pub(crate) async fn direct_reachable(test_url: &str, timeout: Duration, judge: bool) -> bool {
     let Ok(client) = build_client(None, timeout, true) else {
         return false;
     };
-    matches!(client.get(test_url.trim()).send().await, Ok(r) if r.status().is_success())
+    let expect = Expect::for_url(test_url, judge);
+    let Ok(r) = client.get(test_url.trim()).send().await else {
+        return false;
+    };
+    if !expect.status_ok(r.status().as_u16()) {
+        return false;
+    }
+    if !expect.checks_body() {
+        return true;
+    }
+    read_body_capped(r, BODY_LIMIT_PAGE)
+        .await
+        .is_ok_and(|body| expect.body_ok(&body))
 }
 
 #[tauri::command]
@@ -1103,7 +1115,10 @@ mod hostile_proxy_tests {
         r#""content_sha256":"1a0525d8797ca470e7b4a7c47622a89b011760f9db2d587ce7a5e06e99c1bcb9"}"#
     );
 
-    async fn through_mock(status: &'static str, body: &'static str, cached: bool) -> ProxyResult {
+    async fn mock(
+        status: &'static str,
+        body: &'static str,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1126,7 +1141,11 @@ mod hostile_proxy_tests {
             );
             stream.write_all(answer.as_bytes()).await.unwrap();
         });
+        (addr, server)
+    }
 
+    async fn through_mock(status: &'static str, body: &'static str, cached: bool) -> ProxyResult {
+        let (addr, server) = mock(status, body).await;
         let cfg = CheckConfig {
             test_url: "http://judge.invalid/judge".to_string(),
             timeout_ms: 2000,
@@ -1202,5 +1221,20 @@ mod hostile_proxy_tests {
         assert_eq!(result.city, None);
         assert_eq!(result.asn, None);
         assert_eq!(result.org, None);
+    }
+
+    #[tokio::test]
+    async fn direct_probe_requires_the_expected_judge_body() {
+        for (body, expected) in [
+            ("<html>Please log in</html>", false),
+            (r#"{"ip":"198.51.100.8"}"#, false),
+            (FULL_JUDGE, true),
+        ] {
+            let (addr, server) = mock("200 OK", body).await;
+            let url = format!("http://{addr}/judge");
+            let reachable = direct_reachable(&url, Duration::from_secs(2), true).await;
+            server.await.unwrap();
+            assert_eq!(reachable, expected, "{body}");
+        }
     }
 }

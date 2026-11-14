@@ -18,7 +18,10 @@ alive only when a known address gives its own answer (`204` for
 schema, the address from ipify, the example.com page), so a captive portal or a server that
 answers 200 to everything is dead; a custom URL is taken on any 2xx. A judge's
 "busy" response (429, 503 or 504 with an error object) is reported as
-`judge busy` and does not count as a successful check.
+`judge busy` and does not count as a successful check. When every proxy fails,
+the direct control request must pass the same target-specific status and body
+checks; otherwise the run is treated as a local network or check-server problem
+and is not recorded in proxy history.
 
 The **ProxPulse Judge** mode uses a [ProxPulse Judge](https://github.com/nechel12/proxpulse-judge)
 instance: the built-in public one (`proxycheck.lmtunnel.com`) or your own

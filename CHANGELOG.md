@@ -102,6 +102,9 @@ All notable changes to ProxPulse. The format follows
 
 ### Fixed
 
+- The direct reachability probe now requires the selected target's expected
+  status and body, like a proxied check. A captive portal or a judge error no
+  longer makes an unusable check service look available to history or schedules.
 - A failed dispatcher start no longer leaves its unused port registered as a
   listener. Self-upstreams are skipped before the five-attempt limit, so local
   entries cannot hide every working proxy that follows them.
