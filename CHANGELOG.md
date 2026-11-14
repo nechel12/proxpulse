@@ -102,6 +102,9 @@ All notable changes to ProxPulse. The format follows
 
 ### Fixed
 
+- Dispatcher requests now strip headers named by `Connection`, plus `TE` and
+  `Trailer`, on both HTTP-proxy and SOCKS paths. Upgrade handshakes keep a clean
+  `Connection: Upgrade`, and `Transfer-Encoding` body framing is preserved.
 - A SOCKS5 upstream with credentials now offers both no-authentication and
   username/password instead of refusing a server that selects no-authentication.
   Credentials are sent only when the server selects username/password.

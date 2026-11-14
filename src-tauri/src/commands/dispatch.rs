@@ -1,7 +1,7 @@
 use crate::commands::prefs::{remember_dispatch_options, remember_dispatcher, DispatcherPrefs};
 use crate::transport::{
     close_after_response, connect_to_http_proxy, connect_via, find_header_end,
-    prepare_forward_request, read_exact_t, strip_header, write_all_t, Upstream,
+    prepare_forward_request, read_exact_t, strip_hop_by_hop, write_all_t, Upstream,
 };
 use crate::{normalize_proxy, strip_credentials};
 use serde::{Deserialize, Serialize};
@@ -742,13 +742,7 @@ pub(crate) async fn handle_http(mut client: TcpStream, st: Arc<DispatchInner>) {
                 let request = if use_forward {
                     prepare_forward_request(&buf, hdr_end, up)
                 } else {
-                    // SOCKS tunnel: strip local-proxy headers before handing
-                    // the request to the origin.
-                    let stripped = strip_header(&buf, hdr_end, "proxy-authorization");
-                    let end = find_header_end(&stripped).unwrap_or(stripped.len());
-                    let stripped = strip_header(&stripped, end, "proxy-connection");
-                    let end = find_header_end(&stripped).unwrap_or(stripped.len());
-                    strip_header(&stripped, end, "keep-alive")
+                    strip_hop_by_hop(&buf, hdr_end)
                 };
                 // One request per client connection: only this request was
                 // rewritten for (and routed to) this upstream.

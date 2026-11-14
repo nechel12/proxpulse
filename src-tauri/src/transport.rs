@@ -338,10 +338,7 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-/// Remove one header from the header block, preserving the body. The client's
-/// local-proxy credentials must never be forwarded to an upstream proxy or
-/// to the origin.
-pub(crate) fn strip_header(buf: &[u8], hdr_end: usize, name: &str) -> Vec<u8> {
+fn strip_headers(buf: &[u8], hdr_end: usize, mut remove: impl FnMut(&str) -> bool) -> Vec<u8> {
     let end = hdr_end.min(buf.len());
     let head = &buf[..end];
     let mut out = Vec::with_capacity(buf.len());
@@ -353,7 +350,7 @@ pub(crate) fn strip_header(buf: &[u8], hdr_end: usize, name: &str) -> Vec<u8> {
         let line = &head[start..=i];
         let is_target = String::from_utf8_lossy(line)
             .split_once(':')
-            .map(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(key, _)| remove(key.trim()))
             .unwrap_or(false);
         if !is_target {
             out.extend_from_slice(line);
@@ -362,6 +359,72 @@ pub(crate) fn strip_header(buf: &[u8], hdr_end: usize, name: &str) -> Vec<u8> {
     }
     out.extend_from_slice(&head[start..]);
     out.extend_from_slice(&buf[end..]);
+    out
+}
+
+/// Remove one header from the header block, preserving the body. The client's
+/// local-proxy credentials must never be forwarded to an upstream proxy or
+/// to the origin.
+pub(crate) fn strip_header(buf: &[u8], hdr_end: usize, name: &str) -> Vec<u8> {
+    strip_headers(buf, hdr_end, |key| key.eq_ignore_ascii_case(name))
+}
+
+fn request_has_upgrade(buf: &[u8], hdr_end: usize) -> bool {
+    String::from_utf8_lossy(&buf[..hdr_end.min(buf.len())])
+        .lines()
+        .skip(1)
+        .any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("upgrade"))
+        })
+}
+
+/// Strip headers scoped to the client/listener hop, including every field named
+/// by Connection. Transfer-Encoding stays because the body is forwarded as-is.
+/// An Upgrade handshake keeps Upgrade and a clean Connection: Upgrade header.
+pub(crate) fn strip_hop_by_hop(buf: &[u8], hdr_end: usize) -> Vec<u8> {
+    let end = hdr_end.min(buf.len());
+    let head = String::from_utf8_lossy(&buf[..end]);
+    let connection_options: Vec<&str> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    let upgrade = request_has_upgrade(buf, end);
+    let stripped = strip_headers(buf, end, |name| {
+        if name.eq_ignore_ascii_case("connection") {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("upgrade") {
+            return !upgrade;
+        }
+        [
+            "proxy-authorization",
+            "proxy-connection",
+            "keep-alive",
+            "te",
+            "trailer",
+        ]
+        .into_iter()
+        .any(|fixed| name.eq_ignore_ascii_case(fixed))
+            || connection_options
+                .iter()
+                .any(|option| name.eq_ignore_ascii_case(option))
+    });
+    if !upgrade {
+        return stripped;
+    }
+    let Some(end) = find_header_end(&stripped) else {
+        return stripped;
+    };
+    let mut out = Vec::with_capacity(stripped.len() + 22);
+    out.extend_from_slice(&stripped[..end - 2]);
+    out.extend_from_slice(b"Connection: Upgrade\r\n\r\n");
+    out.extend_from_slice(&stripped[end..]);
     out
 }
 
@@ -374,14 +437,7 @@ pub(crate) fn strip_header(buf: &[u8], hdr_end: usize, name: &str) -> Vec<u8> {
 /// `Connection` header: an upgraded connection stays with one host anyway.
 pub(crate) fn close_after_response(buf: &[u8], hdr_end: usize) -> Vec<u8> {
     let end = hdr_end.min(buf.len());
-    let has_upgrade = String::from_utf8_lossy(&buf[..end])
-        .lines()
-        .skip(1)
-        .any(|l| {
-            l.split_once(':')
-                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("upgrade"))
-        });
-    if has_upgrade {
+    if request_has_upgrade(buf, end) {
         return buf.to_vec();
     }
     let stripped = strip_header(buf, end, "connection");
@@ -399,16 +455,7 @@ pub(crate) fn close_after_response(buf: &[u8], hdr_end: usize) -> Vec<u8> {
 /// absolute-form with Proxy-Authorization. Unlike CONNECT, this works with
 /// proxies that only allow CONNECT to port 443.
 pub(crate) fn prepare_forward_request(buf: &[u8], hdr_end: usize, up: &Upstream) -> Vec<u8> {
-    // Drop headers that are hop-by-hop between the client and this listener.
-    // Proxy-Authorization is meant for the local listener, not the upstream;
-    // Proxy-Connection and Keep-Alive are equally meaningless to the origin.
-    // Connection/Upgrade/Transfer-Encoding stay intact so upgrades and body
-    // framing keep working. Then add this upstream's own credentials.
-    let stripped = strip_header(buf, hdr_end, "proxy-authorization");
-    let end = find_header_end(&stripped).unwrap_or(stripped.len());
-    let stripped = strip_header(&stripped, end, "proxy-connection");
-    let end = find_header_end(&stripped).unwrap_or(stripped.len());
-    let stripped = strip_header(&stripped, end, "keep-alive");
+    let stripped = strip_hop_by_hop(buf, hdr_end);
     let Some(auth) = basic_proxy_auth(up.user.as_deref(), up.pass.as_deref()) else {
         return stripped;
     };

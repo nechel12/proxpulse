@@ -15,7 +15,9 @@ and SOCKS5 (detected from the first byte), or only the selected protocol.
 | Failover | the lowest-latency upstream first, then the next ones; up to five attempts |
 
 - An HTTPS tunnel (CONNECT) stays on one upstream until it closes; each plain
-  HTTP request gets its own connection (`Connection: close`).
+  HTTP request gets its own connection (`Connection: close`). Hop-by-hop request
+  headers, including fields named by `Connection`, are removed on both HTTP-proxy
+  and SOCKS paths; Upgrade handshakes and request-body framing are preserved.
 - SOCKS5 upstreams resolve site names themselves, so local DNS does not see
   visited domains (`socks4` cannot and resolves locally). With upstream
   credentials, both no-authentication and username/password are offered and

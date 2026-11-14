@@ -214,14 +214,45 @@ fn forward_request_strips_hop_by_hop_headers() {
         latency: None,
         country: None,
     };
-    let body = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let body = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nConnection: Upgrade, X-Hop\r\nX-Hop: local\r\nX-End: kept\r\nTE: trailers\r\nTrailer: X-Checksum\r\nUpgrade: websocket\r\n\r\n";
     let hdr_end = find_header_end(body).unwrap();
     let text = String::from_utf8(prepare_forward_request(body, hdr_end, &up)).unwrap();
     let lower = text.to_ascii_lowercase();
     assert!(!lower.contains("proxy-connection"));
-    assert!(!lower.contains("keep-alive: timeout"));
-    assert!(text.contains("Connection: Upgrade"));
+    assert!(!lower.contains("keep-alive"));
+    assert!(!lower.contains("x-hop"));
+    assert!(!lower.contains("\r\nte:"));
+    assert!(!lower.contains("trailer:"));
+    assert_eq!(text.matches("Connection: Upgrade").count(), 1);
     assert!(text.contains("Upgrade: websocket"));
+    assert!(text.contains("X-End: kept"));
+}
+
+#[test]
+fn forward_request_strips_connection_options_without_breaking_body_framing() {
+    let up = Upstream {
+        raw: "http://proxy:8080".into(),
+        url: "http://proxy:8080".into(),
+        scheme: "http".into(),
+        host: "proxy".into(),
+        port: 8080,
+        user: None,
+        pass: None,
+        latency: None,
+        country: None,
+    };
+    let body = b"POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Hop\r\nX-Hop: local\r\nX-End: kept\r\nTE: trailers\r\nTrailer: X-Checksum\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let stripped = prepare_forward_request(body, find_header_end(body).unwrap(), &up);
+    let final_request = close_after_response(&stripped, find_header_end(&stripped).unwrap());
+    let text = String::from_utf8(final_request).unwrap();
+    let lower = text.to_ascii_lowercase();
+    assert!(!lower.contains("x-hop"));
+    assert!(!lower.contains("\r\nte:"));
+    assert!(!lower.contains("trailer:"));
+    assert!(text.contains("Transfer-Encoding: chunked"));
+    assert!(text.contains("X-End: kept"));
+    assert!(text.contains("Connection: close"));
+    assert!(text.ends_with("0\r\n\r\n"));
 }
 
 #[test]

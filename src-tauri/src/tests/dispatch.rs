@@ -489,7 +489,7 @@ async fn http_forward_uses_absolute_form_and_proxy_auth() {
     });
 
     client
-        .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: X-Hop\r\nX-Hop: local\r\nTE: trailers\r\nTrailer: X-Checksum\r\nX-End: kept\r\n\r\n")
         .await
         .unwrap();
     // Half-close the request side so copy_bidirectional can finish once
@@ -508,6 +508,11 @@ async fn http_forward_uses_absolute_form_and_proxy_auth() {
         .unwrap();
     assert!(captured.starts_with("GET http://example.com/ HTTP/1.1"));
     assert!(captured.contains("Proxy-Authorization: Basic dTpw"));
+    let lower = captured.to_ascii_lowercase();
+    assert!(!lower.contains("x-hop"));
+    assert!(!lower.contains("\r\nte:"));
+    assert!(!lower.contains("trailer:"));
+    assert!(captured.contains("X-End: kept"));
     // Only this request is rewritten for the upstream, so the connection
     // must not be reused for the next one.
     assert!(captured.contains("Connection: close\r\n"));
