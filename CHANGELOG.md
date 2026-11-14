@@ -102,6 +102,9 @@ All notable changes to ProxPulse. The format follows
 
 ### Fixed
 
+- Existing `direct_ip` and `nonce` parameters in a judge URL are replaced,
+  including percent-encoded names, instead of being duplicated and rejected by
+  the judge. Other query parameters and the URL fragment are preserved.
 - The direct reachability probe now requires the selected target's expected
   status and body, like a proxied check. A captive portal or a judge error no
   longer makes an unusable check service look available to history or schedules.

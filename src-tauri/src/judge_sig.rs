@@ -121,14 +121,24 @@ pub(crate) fn new_nonce() -> String {
 
 /// A judge URL with our direct IP (when known) and the nonce in the query.
 pub(crate) fn judge_query(url: &str, direct_ip: Option<&str>, challenge: &str) -> String {
-    let mut out = url.to_string();
-    let mut sep = if url.contains('?') { '&' } else { '?' };
-    if let Some(ip) = direct_ip.filter(|ip| !ip.is_empty()) {
-        out.push_str(&format!("{sep}direct_ip={ip}"));
-        sep = '&';
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return url.to_string();
+    };
+    let retained: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key != "direct_ip" && key != "nonce")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    {
+        let mut query = parsed.query_pairs_mut();
+        query.clear();
+        query.extend_pairs(retained);
+        if let Some(ip) = direct_ip.filter(|ip| !ip.is_empty()) {
+            query.append_pair("direct_ip", ip);
+        }
+        query.append_pair("nonce", challenge);
     }
-    out.push_str(&format!("{sep}nonce={challenge}"));
-    out
+    parsed.to_string()
 }
 
 /// `/key` next to a `/judge` endpoint (custom paths keep their prefix).

@@ -53,7 +53,9 @@ The **HTTPS** and **HTTP** boxes decide how the judge is reached:
 > not prove integrity. In HTTPS + HTTP mode, geo from the HTTPS answer is kept.
 > A key that came over plain HTTP brings a note under the status line, because
 > it protects against the checked proxy but not against anyone on your path to
-> the judge. Your direct IP (`direct_ip`) goes only into HTTP requests. A judge
+> the judge. Your direct IP (`direct_ip`) goes only into HTTP requests. Existing
+> `direct_ip` and `nonce` query parameters are replaced rather than duplicated;
+> other query parameters and fragments are preserved. A judge
 > that redirects HTTP to HTTPS (such as Render) and proxies that allow only port
 > 443 give no anonymity; the proxy stays alive.
 

@@ -112,6 +112,18 @@ fn judge_keys_and_urls() {
         judge_query("http://h/judge?x=1", Some(""), "n0nce123"),
         "http://h/judge?x=1&nonce=n0nce123"
     );
+    assert_eq!(
+        judge_query(
+            "https://h/judge?nonce=old&x=1&direct_ip=192.0.2.1&%6Eonce=encoded#fragment",
+            Some("203.0.113.7"),
+            "new"
+        ),
+        "https://h/judge?x=1&direct_ip=203.0.113.7&nonce=new#fragment"
+    );
+    assert_eq!(
+        judge_query("https://h/judge?direct_ip=192.0.2.1", None, "new"),
+        "https://h/judge?nonce=new"
+    );
     let n = new_nonce();
     assert_eq!(n.len(), 24);
     assert_ne!(n, new_nonce());
