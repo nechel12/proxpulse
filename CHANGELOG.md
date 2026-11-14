@@ -102,6 +102,9 @@ All notable changes to ProxPulse. The format follows
 
 ### Fixed
 
+- A SOCKS5 upstream with credentials now offers both no-authentication and
+  username/password instead of refusing a server that selects no-authentication.
+  Credentials are sent only when the server selects username/password.
 - Existing `direct_ip` and `nonce` parameters in a judge URL are replaced,
   including percent-encoded names, instead of being duplicated and rejected by
   the judge. Other query parameters and the URL fragment are preserved.

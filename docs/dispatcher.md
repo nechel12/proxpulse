@@ -17,7 +17,9 @@ and SOCKS5 (detected from the first byte), or only the selected protocol.
 - An HTTPS tunnel (CONNECT) stays on one upstream until it closes; each plain
   HTTP request gets its own connection (`Connection: close`).
 - SOCKS5 upstreams resolve site names themselves, so local DNS does not see
-  visited domains (`socks4` cannot and resolves locally).
+  visited domains (`socks4` cannot and resolves locally). With upstream
+  credentials, both no-authentication and username/password are offered and
+  the server's choice is followed; credentials are sent only if requested.
 - The pool fills from every check (existing entries are kept), can be
   filtered, sorted, synced and cleared, and is saved to disk between launches.
 - Request and error counters, the current upstream and the last error are

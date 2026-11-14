@@ -174,7 +174,7 @@ pub(crate) async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
     d: Duration,
 ) -> std::io::Result<S> {
     if user.is_some() {
-        write_all_t(&mut s, &[0x05, 0x01, 0x02], d).await?;
+        write_all_t(&mut s, &[0x05, 0x02, 0x00, 0x02], d).await?;
     } else {
         write_all_t(&mut s, &[0x05, 0x01, 0x00], d).await?;
     }

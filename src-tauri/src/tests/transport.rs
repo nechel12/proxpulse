@@ -62,6 +62,47 @@ async fn socks_local_dns_modes() {
     );
 }
 
+#[tokio::test]
+async fn socks5_credentials_allow_server_to_choose_auth() {
+    for method in [0x00, 0x02] {
+        let (client, mut server) = tokio::io::duplex(64);
+        let peer = tokio::spawn(async move {
+            let mut greeting = [0u8; 4];
+            server.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x02, 0x00, 0x02]);
+            server.write_all(&[0x05, method]).await.unwrap();
+            if method == 0x02 {
+                let mut auth = [0u8; 5];
+                server.read_exact(&mut auth).await.unwrap();
+                assert_eq!(auth, [0x01, 1, b'u', 1, b'p']);
+                server.write_all(&[0x01, 0x00]).await.unwrap();
+            }
+            let mut connect = [0u8; 5];
+            server.read_exact(&mut connect).await.unwrap();
+            assert_eq!(connect, [0x05, 0x01, 0x00, 0x03, 11]);
+            let mut target = [0u8; 13];
+            server.read_exact(&mut target).await.unwrap();
+            assert_eq!(&target[..11], b"example.com");
+            assert_eq!(&target[11..], &80u16.to_be_bytes());
+            server
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+        });
+        socks5_connect(
+            client,
+            "example.com",
+            80,
+            Some("u".to_string()),
+            Some("p".to_string()),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        peer.await.unwrap();
+    }
+}
+
 #[test]
 fn forward_request_adds_proxy_auth_once() {
     let up = Upstream {
