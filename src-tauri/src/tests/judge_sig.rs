@@ -130,13 +130,16 @@ fn judge_integrity_prefers_the_signature() {
     );
     assert_eq!(
         judge_tamper(NotSigned, Some("a"), Some("a")).as_deref(),
-        Some("ok")
+        Some("unverified")
     );
     assert_eq!(
         judge_tamper(NotSigned, Some("a"), Some("b")).as_deref(),
         Some("modified")
     );
-    assert_eq!(judge_tamper(NotSigned, None, Some("b")), None);
+    assert_eq!(
+        judge_tamper(NotSigned, None, Some("b")).as_deref(),
+        Some("unverified")
+    );
 }
 
 #[test]

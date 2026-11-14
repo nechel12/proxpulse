@@ -3,13 +3,14 @@
 
 use crate::baseline::Baseline;
 use crate::commands::check::{answered_in_clear, is_tls_target};
-use crate::http::{build_client, read_body_capped, BODY_LIMIT_PAGE};
+use crate::http::{build_client, looks_like_ip, read_body_capped, BODY_LIMIT_PAGE};
 use crate::{judge_sig, ProxyResult};
 use serde::Deserialize;
 use std::time::Duration;
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct JudgeGeo {
+    ip: String,
     country: Option<String>,
     country_code: Option<String>,
     city: Option<String>,
@@ -17,36 +18,54 @@ struct JudgeGeo {
     aso: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 struct JudgeBody {
-    ip: Option<String>,
-    anonymity: Option<String>,
-    ip_type: Option<String>,
-    geo: Option<JudgeGeo>,
-    content_sha256: Option<String>,
+    ip: String,
+    headers: std::collections::HashMap<String, String>,
+    xff_chain: Vec<String>,
+    anonymity: String,
+    ip_type: String,
+    geo: JudgeGeo,
+    content_version: u8,
+    content_sha256: String,
+}
+
+fn parse_judge_body(body: &str) -> Option<JudgeBody> {
+    let mut jb: JudgeBody = serde_json::from_str(body).ok()?;
+    jb.ip = jb.ip.trim().to_string();
+    let valid = looks_like_ip(&jb.ip)
+        && looks_like_ip(&jb.geo.ip)
+        && matches!(jb.anonymity.as_str(), "elite" | "anonymous" | "transparent")
+        && matches!(
+            jb.ip_type.as_str(),
+            "datacenter" | "mobile" | "business" | "residential" | "unknown"
+        )
+        && jb.content_version == 1
+        && jb.content_sha256.len() == 64
+        && jb.content_sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return None;
+    }
+    jb.content_sha256.make_ascii_lowercase();
+    Some(jb)
+}
+
+pub(crate) fn judge_body_ok(body: &str) -> bool {
+    parse_judge_body(body).is_some()
 }
 
 pub(crate) fn try_parse_judge_body(res: &mut ProxyResult, body: &str) -> Option<String> {
-    let jb: JudgeBody = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    if let Some(ip) = jb.ip {
-        let t = ip.trim().to_string();
-        if !t.is_empty() {
-            res.ip = Some(t);
-        }
-    }
-    res.anonymity = jb.anonymity;
-    res.ip_type = jb.ip_type;
-    if let Some(g) = jb.geo {
-        res.country = g.country;
-        res.country_code = g.country_code;
-        res.city = g.city;
-        res.asn = g.asn.map(|n| n.to_string());
-        res.org = g.aso;
-    }
-    jb.content_sha256
+    let jb = parse_judge_body(body)?;
+    res.ip = Some(jb.ip);
+    res.anonymity = Some(jb.anonymity);
+    res.ip_type = Some(jb.ip_type);
+    res.country = jb.geo.country;
+    res.country_code = jb.geo.country_code;
+    res.city = jb.geo.city;
+    res.asn = jb.geo.asn.map(|n| n.to_string());
+    res.org = jb.geo.aso;
+    let _ = (jb.headers, jb.xff_chain);
+    Some(jb.content_sha256)
 }
 
 /// Direct judge endpoint used for the content hash baseline. For a custom
@@ -75,8 +94,7 @@ pub(crate) async fn fetch_direct_judge_sha(judge_url: &str, timeout: Duration) -
         return None;
     }
     let body = read_body_capped(r, BODY_LIMIT_PAGE).await.ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    v.get("content_sha256")?.as_str().map(|s| s.to_string())
+    parse_judge_body(&body).map(|jb| jb.content_sha256)
 }
 
 pub(crate) fn signature_header(r: &reqwest::Response) -> Option<String> {
@@ -108,7 +126,7 @@ pub(crate) fn judge_baseline_url(
     judge_direct_url(test_url)
 }
 
-/// Drop everything a rewritten judge answer said: its exit IP and geo would
+/// Drop everything an unverified judge answer said: its exit IP and geo would
 /// otherwise reach the pool's countries, the dispatcher's country filter,
 /// DNSBL and the geo cache.
 pub(crate) fn forget_judge_answer(res: &mut ProxyResult) {
@@ -122,9 +140,8 @@ pub(crate) fn forget_judge_answer(res: &mut ProxyResult) {
     res.anonymity = None;
 }
 
-/// Anonymity and integrity from a judge answer reached over HTTP. A judge
-/// that signs decides integrity by the signature; an answer that fails it
-/// was rewritten on the way, so its anonymity verdict is dropped too.
+/// Anonymity and integrity from a judge answer reached over HTTP. Only a
+/// valid signature proves both; a missing or unavailable key cannot.
 pub(crate) fn apply_judge_integrity(
     res: &mut ProxyResult,
     baseline: &Baseline,
@@ -135,7 +152,7 @@ pub(crate) fn apply_judge_integrity(
     // Without our direct IP the judge cannot see a leak: its "elite" or
     // "anonymous" may hide "transparent", so there is no verdict, as without
     // a judge.
-    if check == judge_sig::SignatureCheck::Invalid || baseline.direct_ip.is_none() {
+    if check != judge_sig::SignatureCheck::Valid || baseline.direct_ip.is_none() {
         res.anonymity = None;
     }
 }
@@ -191,17 +208,13 @@ pub(crate) async fn judge_over_http(
     let Ok(body) = read_body_capped(r, BODY_LIMIT_PAGE).await else {
         return;
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+    let Some(jb) = parse_judge_body(&body) else {
         return;
     };
-    res.anonymity = v
-        .get("anonymity")
-        .and_then(|a| a.as_str())
-        .map(str::to_string);
-    let proxy_sha = v.get("content_sha256").and_then(|s| s.as_str());
+    res.anonymity = Some(jb.anonymity);
     let check =
         check_answer_signature(baseline, nonce, direct_ip, body.as_bytes(), sig.as_deref()).await;
-    apply_judge_integrity(res, baseline, check, proxy_sha);
+    apply_judge_integrity(res, baseline, check, Some(&jb.content_sha256));
 }
 
 /// `https://host/ip` next to a judge address: the judge tells a direct client

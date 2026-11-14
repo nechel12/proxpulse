@@ -8,6 +8,11 @@ All notable changes to ProxPulse. The format follows
 
 ### Security
 
+- Judge busy responses and malformed or incomplete `/judge` JSON no longer count
+  as successful checks. Without a valid signature, an HTTP judge answer keeps
+  only its liveness result: its exit IP, geo and anonymity are discarded, its
+  geo is not taken from the cache, and a matching content hash is `unverified`
+  rather than `ok`. Geo obtained over HTTPS remains trusted in dual mode.
 - A settings import or reset can no longer leave a running dispatcher open.
   An import keeps what its file does not mention (a file without dispatcher
   settings used to reset every dispatcher's login and country filter), and a

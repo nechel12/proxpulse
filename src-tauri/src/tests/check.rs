@@ -192,8 +192,31 @@ fn known_check_addresses_must_give_their_own_answer() {
     assert!(e("http://ip-api.com/json", false).body_ok(r#"{"status":"success","query":"1.2.3.4"}"#));
     assert!(e("https://httpbin.org/ip", false).body_ok(r#"{"origin":"1.2.3.4"}"#));
     assert!(e("https://api.ipify.org", false).body_ok("1.2.3.4\n"));
-    assert!(Expect::Judge.body_ok(r#"{"ip":"1.2.3.4","anonymity":"elite"}"#));
-    // The judge's own "busy" answers mean the proxy delivered them.
+    let judge = serde_json::json!({
+        "ip": "198.51.100.8",
+        "headers": {},
+        "xff_chain": [],
+        "anonymity": "elite",
+        "geo": {"ip": "198.51.100.8", "country": "Testland"},
+        "geo_source": null,
+        "ip_type": "datacenter",
+        "content_version": 1,
+        "content_sha256": "1a0525d8797ca470e7b4a7c47622a89b011760f9db2d587ce7a5e06e99c1bcb9"
+    })
+    .to_string();
+    assert!(Expect::Judge.body_ok(&judge));
+    let invalid = [
+        r#"{"ip":"1.2.3.4"}"#.to_string(),
+        judge.replace("198.51.100.8", "not an ip"),
+        judge.replace("elite", "unknown"),
+        judge.replace("datacenter", "residential/isp"),
+        judge.replace("1a0525", "zz0525"),
+        judge.replace("\"content_version\":1", "\"content_version\":2"),
+    ];
+    for body in invalid {
+        assert!(!Expect::Judge.body_ok(&body), "{body}");
+    }
+    // Busy is an error classification, not evidence that the target answered.
     assert!(judge_busy(429, r#"{"error":"rate limited"}"#));
     assert!(judge_busy(503, r#"{"error":"busy"}"#));
     assert!(!judge_busy(503, "<html>Service Unavailable</html>"));
@@ -342,6 +365,29 @@ fn a_forged_judge_answer_leaves_no_exit_ip_or_geo() {
     assert!(res.city.is_none() && res.asn.is_none() && res.org.is_none());
     assert!(res.ip_type.is_none() && res.anonymity.is_none());
     assert!(res.alive);
+}
+
+#[test]
+fn unsigned_http_anonymity_does_not_clear_https_geo() {
+    let mut res = dead_result("1.2.3.4:8080".into(), "HTTP".into(), 1, String::new());
+    res.country = Some("United States".into());
+    res.country_code = Some("US".into());
+    res.anonymity = Some("elite".into());
+    let baseline = crate::baseline::Baseline {
+        direct_ip: Some("203.0.113.7".into()),
+        judge_content_sha: Some("abc".into()),
+        ..crate::baseline::Baseline::default()
+    };
+    crate::judge::apply_judge_integrity(
+        &mut res,
+        &baseline,
+        crate::judge_sig::SignatureCheck::Unchecked,
+        Some("abc"),
+    );
+    assert_eq!(res.tamper.as_deref(), Some("unverified"));
+    assert_eq!(res.anonymity, None);
+    assert_eq!(res.country.as_deref(), Some("United States"));
+    assert_eq!(res.country_code.as_deref(), Some("US"));
 }
 
 #[test]

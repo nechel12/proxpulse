@@ -331,11 +331,7 @@ impl Expect {
         let json = || serde_json::from_str::<serde_json::Value>(body).ok();
         match self {
             Self::AnySuccess | Self::NoContent => true,
-            Self::Judge => json().is_some_and(|v| {
-                ["anonymity", "content_sha256", "ip"]
-                    .iter()
-                    .any(|k| v.get(k).is_some())
-            }),
+            Self::Judge => judge_body_ok(body),
             Self::JsonWith(keys) => json().is_some_and(|v| keys.iter().any(|k| v.get(k).is_some())),
             Self::Address => looks_like_ip(body.trim()),
             Self::ExamplePage => body.contains("Example Domain"),
@@ -343,8 +339,8 @@ impl Expect {
     }
 }
 
-/// A judge's own "busy" answer (429 rate limited, 503 busy, 504 timeout):
-/// the proxy delivered it, so the proxy works; only the verdict is missing.
+/// Classify a judge's own "busy" error (429 rate limited, 503 busy, 504
+/// timeout). Delivering an error page does not prove the target works.
 pub(crate) fn judge_busy(status: u16, body: &str) -> bool {
     matches!(status, 429 | 503 | 504)
         && serde_json::from_str::<serde_json::Value>(body)
@@ -506,16 +502,14 @@ async fn check_candidate_inner(
                 let status = r.status().as_u16();
                 let ms = start.elapsed().as_millis() as u64;
                 if flags.judge && matches!(status, 429 | 503 | 504) {
-                    // The judge's own "busy" answer came through the proxy.
                     let body = read_body_capped(r, BODY_LIMIT_SMALL)
                         .await
                         .unwrap_or_default();
-                    if judge_busy(status, &body) {
-                        latencies.push(ms);
-                        last_err = None;
+                    last_err = Some(if judge_busy(status, &body) {
+                        format!("judge busy (http {status})")
                     } else {
-                        last_err = Some(format!("http {status}"));
-                    }
+                        format!("http {status}")
+                    });
                     continue;
                 }
                 if !(200..300).contains(&status) {
@@ -601,6 +595,7 @@ async fn check_candidate_inner(
         dnsbl: None,
     };
 
+    let mut trust_judge_geo = true;
     if let Some(b) = first_body {
         if flags.judge {
             let proxy_sha = try_parse_judge_body(&mut res, &b);
@@ -613,8 +608,9 @@ async fn check_candidate_inner(
                     first_sig.as_deref(),
                 )
                 .await;
+                trust_judge_geo = check == judge_sig::SignatureCheck::Valid;
                 apply_judge_integrity(&mut res, baseline, check, proxy_sha.as_deref());
-                if check == judge_sig::SignatureCheck::Invalid {
+                if !trust_judge_geo {
                     forget_judge_answer(&mut res);
                 }
             } else {
@@ -631,8 +627,10 @@ async fn check_candidate_inner(
     // a geo lookup for the default generate_204 URL.
     // Keyed by the normalized URL without credentials: raw column formats
     // (`host:port:user:pass`) would put the password into the key.
-    if let Some(entry) = geo_cache.get(&geo_key(&url)) {
-        apply_cached_geo(&mut res, entry);
+    if trust_judge_geo {
+        if let Some(entry) = geo_cache.get(&geo_key(&url)) {
+            apply_cached_geo(&mut res, entry);
+        }
     }
     // deep stages run concurrently: worst case ~1 timeout instead of 4 in a row
     if !flags.judge && !cancel.load(Ordering::Relaxed) {
@@ -1089,4 +1087,120 @@ pub(crate) async fn check_direct(test_url: String, timeout_ms: u64) -> Result<u6
         return Err(format!("http {}", r.status().as_u16()));
     }
     Ok(start.elapsed().as_millis() as u64)
+}
+
+#[cfg(test)]
+mod hostile_proxy_tests {
+    use super::*;
+    use crate::baseline::Baseline;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const HASH: &str = "1a0525d8797ca470e7b4a7c47622a89b011760f9db2d587ce7a5e06e99c1bcb9";
+    const FULL_JUDGE: &str = concat!(
+        r#"{"ip":"198.51.100.8","headers":{},"xff_chain":[],"anonymity":"elite","#,
+        r#""geo":{"ip":"198.51.100.8","aso":"Forged","asn":64500},"#,
+        r#""ip_type":"residential","content_version":1,"#,
+        r#""content_sha256":"1a0525d8797ca470e7b4a7c47622a89b011760f9db2d587ce7a5e06e99c1bcb9"}"#
+    );
+
+    async fn through_mock(status: &'static str, body: &'static str, cached: bool) -> ProxyResult {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+
+        let cfg = CheckConfig {
+            test_url: "http://judge.invalid/judge".to_string(),
+            timeout_ms: 2000,
+            precheck: false,
+            with_geo: false,
+            with_anonymity: false,
+            with_tamper: false,
+            with_tls: false,
+            judge_mode: true,
+            ..CheckConfig::default()
+        }
+        .sanitized();
+        let url = format!("http://{addr}");
+        let mut geo_cache = HashMap::new();
+        if cached {
+            geo_cache.insert(
+                geo_key(&url),
+                GeoCacheEntry {
+                    proxy: url.clone(),
+                    ip: Some("198.51.100.8".to_string()),
+                    country: Some("Cacheland".to_string()),
+                    country_code: Some("CL".to_string()),
+                    city: Some("Cached City".to_string()),
+                    isp: None,
+                    org: None,
+                    asn: None,
+                    ip_type: Some("datacenter".to_string()),
+                },
+            );
+        }
+        let run = Run {
+            test_url: cfg.test_url.clone(),
+            timeout: cfg.timeout(),
+            repeats: cfg.repeats,
+            flags: cfg.flags(),
+            baseline: Arc::new(Baseline {
+                direct_ip: Some("203.0.113.7".to_string()),
+                judge_content_sha: Some(HASH.to_string()),
+                ..Baseline::default()
+            }),
+            geo_cache,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let result = check_candidate(&run, addr.to_string(), url, "HTTP".to_string()).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn busy_and_partial_judge_answers_are_not_successful() {
+        let busy = through_mock("503 Service Unavailable", r#"{"error":"busy"}"#, false).await;
+        assert!(!busy.alive);
+        assert_eq!(busy.latency_ms, None);
+        assert_eq!(busy.error.as_deref(), Some("judge busy (http 503)"));
+
+        let partial = through_mock("200 OK", r#"{"ip":"198.51.100.8"}"#, false).await;
+        assert!(!partial.alive);
+        assert_eq!(partial.latency_ms, None);
+        assert_eq!(partial.error.as_deref(), Some("unexpected answer"));
+    }
+
+    #[tokio::test]
+    async fn unsigned_judge_fields_and_cached_geo_are_not_trusted() {
+        let result = through_mock("200 OK", FULL_JUDGE, true).await;
+        assert!(result.alive);
+        assert!(result.latency_ms.is_some());
+        assert_eq!(result.tamper.as_deref(), Some("unverified"));
+        assert_eq!(result.ip, None);
+        assert_eq!(result.anonymity, None);
+        assert_eq!(result.ip_type, None);
+        assert_eq!(result.country, None);
+        assert_eq!(result.country_code, None);
+        assert_eq!(result.city, None);
+        assert_eq!(result.asn, None);
+        assert_eq!(result.org, None);
+    }
 }

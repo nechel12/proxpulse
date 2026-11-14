@@ -14,10 +14,11 @@ through every proxy: `google`/`cloudflare` `generate_204` (fastest),
 (exit IP and geo in one request), `example.com`, or **Custom URL…**. The URL
 that will actually be requested is shown under the list. A proxy counts as
 alive only when a known address gives its own answer (`204` for
-`generate_204`, the JSON of ip-api, httpbin or the judge, the address from
-ipify, the example.com page), so a captive portal or a server that answers 200
-to everything is dead; a custom URL is taken on any 2xx. A judge's own "busy"
-answer (429, 503) still shows the proxy works, without a verdict.
+`generate_204`, the expected JSON from ip-api or httpbin, the complete judge
+schema, the address from ipify, the example.com page), so a captive portal or a server that
+answers 200 to everything is dead; a custom URL is taken on any 2xx. A judge's
+"busy" response (429, 503 or 504 with an error object) is reported as
+`judge busy` and does not count as a successful check.
 
 The **ProxPulse Judge** mode uses a [ProxPulse Judge](https://github.com/nechel12/proxpulse-judge)
 instance: the built-in public one (`proxycheck.lmtunnel.com`) or your own
@@ -28,9 +29,9 @@ The **HTTPS** and **HTTP** boxes decide how the judge is reached:
 
 | Choice | Through each proxy | Result |
 |---|---|---|
-| HTTPS + HTTP (default) | `https://…/judge`, then `http://…/judge` | liveness, ping and geo over HTTPS; anonymity and integrity over HTTP |
+| HTTPS + HTTP (default) | `https://…/judge`, then `http://…/judge` | liveness, ping and geo over HTTPS; signed anonymity and integrity over HTTP |
 | HTTPS | `https://…/judge` | liveness, ping and geo; no anonymity or integrity |
-| HTTP | `http://…/judge` | everything over HTTP; proxies limited to port 443 look dead |
+| HTTP | `http://…/judge` | liveness and ping; IP, geo, anonymity and integrity only with a valid signature |
 
 > [!IMPORTANT]
 > **Anonymity needs plain HTTP.** Inside an HTTPS tunnel the proxy can neither
@@ -38,16 +39,20 @@ The **HTTPS** and **HTTP** boxes decide how the judge is reached:
 > HTTP the proxy sees the request, and could also rewrite the answer. The
 > judge signs each `/judge` answer together with a random nonce and your direct
 > IP; ProxPulse fetches the judge's key directly, not through a proxy (over
-> HTTPS when the judge serves it, otherwise over HTTP). An answer that fails the
-> check is marked `?mod` and its anonymity verdict is dropped; before that,
-> ProxPulse fetches the key once more per run, in case the judge restarted with
-> a new one. A judge without `/key` is used unsigned. If the key could not be
-> fetched, answers are marked `?unv`; a key that came over plain HTTP brings a
-> note under the status line, because it protects against the checked proxy but
-> not against anyone on your path to the judge. Your direct IP (`direct_ip`) goes
-> only into HTTP requests. A judge that redirects HTTP to HTTPS (such as
-> Render) and proxies that allow only port 443 give no anonymity; the proxy
-> stays alive.
+> HTTPS when the judge serves it, otherwise over HTTP). Before rejecting a
+> signature, ProxPulse fetches the key once more per run, in case the judge
+> restarted with a new one. A failed check is marked `?mod`, and its IP, geo and
+> anonymity are discarded.
+>
+> Without `/key`, or when the key cannot be fetched, an HTTP answer is marked
+> `?unv` (`?mod` on a detectable hash mismatch). Its IP, geo and anonymity are
+> not trusted, cached geo is not applied, and a matching content hash alone does
+> not prove integrity. In HTTPS + HTTP mode, geo from the HTTPS answer is kept.
+> A key that came over plain HTTP brings a note under the status line, because
+> it protects against the checked proxy but not against anyone on your path to
+> the judge. Your direct IP (`direct_ip`) goes only into HTTP requests. A judge
+> that redirects HTTP to HTTPS (such as Render) and proxies that allow only port
+> 443 give no anonymity; the proxy stays alive.
 
 A self-hosted judge for anonymity must answer over plain HTTP (for example
 `docker run -p 80:8000 -e TRUST_PROXY=0 ghcr.io/nechel12/proxpulse-judge`

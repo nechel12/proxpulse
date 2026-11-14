@@ -224,8 +224,8 @@ pub(crate) async fn check_signature<'a>(
     }
 }
 
-/// Integrity of a judge answer: a signature decides when the judge signs;
-/// otherwise the content hash is compared with the direct answer.
+/// Integrity of a judge answer: only a valid signature proves it intact.
+/// Without one, a mismatched content hash still proves modification.
 pub(crate) fn judge_tamper(
     check: SignatureCheck,
     base_sha: Option<&str>,
@@ -238,13 +238,9 @@ pub(crate) fn judge_tamper(
         // The direct answer had a hash and this one has none: something else
         // answered in the judge's place.
         SignatureCheck::NotSigned if base_sha.is_some() && proxy_sha.is_none() => "modified",
-        SignatureCheck::NotSigned => {
-            if same_hash? {
-                "ok"
-            } else {
-                "modified"
-            }
-        }
+        SignatureCheck::NotSigned if same_hash == Some(false) => "modified",
+        SignatureCheck::NotSigned if proxy_sha.is_some() => "unverified",
+        SignatureCheck::NotSigned => return None,
         // A proxy can keep the hash and rewrite the verdict, so here a matching
         // hash proves nothing: only a mismatch is a result.
         SignatureCheck::Unchecked => {
