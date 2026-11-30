@@ -149,7 +149,8 @@ dead** checks only the dead proxies again and updates their rows in place.
   for the same ASN are grouped together.
 - **Speed test** downloads 1–25 MB (set under the check parameters) from
   `speed.cloudflare.com` through up to three proxies at a time and shows
-  Mbit/s, with the connect, TLS and first-byte times in the tooltip.
+  Mbit/s, with the connect, TLS and first-byte times in the tooltip. A pool
+  entry from a subscription keeps its public-address restriction here too.
 - **Uptime** is the share of checks, manual and scheduled, in which the proxy
   was alive; the tooltip adds the check count, the last time it was alive and
   its average ping. The pool can be sorted by reliability, which trusts few

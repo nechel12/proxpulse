@@ -7,7 +7,8 @@
 The **Settings** tab holds the app-wide options:
 
 - **General**: language, theme (dark, light or the system one), and hiding
-  logins and passwords in the tables; exports and copies keep them.
+  logins and passwords in the tables (on by default); exports and copies keep
+  them.
 - **Startup and tray**: what closing the window does (quit, or hide to the
   tray); starting with the system, optionally straight to the tray; starting
   the dispatcher at launch with the last port, mode and listener when the

@@ -19,6 +19,9 @@ All notable changes to ProxPulse. The format follows
   to the pool. Checks and the dispatcher pin the vetted addresses before
   connecting. The Pool API uses one snapshot for login verification and
   deciding whether to show upstream passwords.
+- Speed tests keep subscription entries on public addresses too.
+- Proxy passwords are hidden in the tables by default; the setting still
+  reveals them.
 - Update `url`, `cookie`, and `rustix` to address RustSec advisories and
   replace the yanked `async-executor` release.
 - Preserve literal percent sequences in proxy credentials from column formats.
