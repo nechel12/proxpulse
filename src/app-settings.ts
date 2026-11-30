@@ -85,7 +85,7 @@ function setSwitch(id: string, on: boolean): void {
 
 /** Global app settings on the Settings tab. */
 export class AppSettings {
-  hideCreds = readFlag("pp-hide-creds", false);
+  hideCreds = readFlag("pp-hide-creds", true);
   updateOnStart = readFlag("pp-upd-auto", true);
   notifications = readFlag("pp-notify", true);
   /** Notify when a scheduled check leaves fewer proxies than this. */
