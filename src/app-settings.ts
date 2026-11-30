@@ -11,7 +11,7 @@ import {
   type PoolFileEntry,
   type PrefsUpdate,
 } from "./settings-io.ts";
-import { MAIN_POOL, MAX_PROXIES, forgetPoolSettings, type PoolMeta } from "./pools.ts";
+import { MAIN_POOL, MAX_POOLS, MAX_PROXIES, type PoolMeta } from "./pools.ts";
 import type { Translate, StatusSetter } from "./ui-types.ts";
 
 
@@ -262,7 +262,8 @@ export class AppSettings {
   private async importSettings(file: File): Promise<void> {
     const { t, setStatusText } = this.deps;
     if (this.refuseWhileBusy()) return;
-    const parsed = file.size > 16 * 1024 * 1024 ? null : parseSettingsFile(await file.text());
+    const text = file.size <= 16 * 1024 * 1024 ? await file.text().catch(() => null) : null;
+    const parsed = text === null ? null : parseSettingsFile(text);
     if (!parsed) {
       setStatusText("data-status", () => t("settings_bad"));
       return;
@@ -271,27 +272,39 @@ export class AppSettings {
     const question = parsed.pool || parsed.pools.some((p) => p.items)
       ? t("settings_import_pool_confirm", { n: proxies })
       : t("settings_import_confirm");
-    if (!(await askConfirm(question))) return;
     const ids = new Set([...this.deps.pools().map((p) => p.id), ...parsed.pools.map((p) => p.meta.id)]);
-    applySettings(localStorage, parsed.storage, [...ids]);
+    if (ids.size > MAX_POOLS) {
+      setStatusText("data-status", () => t("settings_import_pool_limit", { n: MAX_POOLS }));
+      return;
+    }
+    if (!(await askConfirm(question)) || this.refuseWhileBusy()) return;
     try {
-      // What the file leaves out stays as it is: defaults in its place would
-      // drop the dispatchers' logins and filters.
-      const current = await invoke<BackendPrefs>("get_app_prefs");
-      const prefs = mergeImportedPrefs(parsed.prefs, current);
-      await invoke("set_app_prefs", { prefs });
-      if (prefs.poolApi) await applyPoolApi(prefs.poolApi).catch(() => { /* the port may be taken */ });
-      if (parsed.pool) await invoke("set_dispatch_pool", { items: parsed.pool });
-      if (parsed.pools.length) {
-        const restored = await invoke<PoolMeta[]>("restore_pools", { pools: parsed.pools.map((p) => p.meta) });
-        const known = new Set(restored.map((p) => p.id));
-        for (const p of parsed.pools) {
-          // A full registry takes no more pools: drop what was written for them.
-          if (!known.has(p.meta.id)) forgetPoolSettings(localStorage, p.meta.id);
-          else if (p.items) await invoke("set_dispatch_pool", { pool: p.meta.id, items: p.items });
+      if (this.deps.isTauriRuntime()) {
+        const current = await invoke<BackendPrefs>("get_app_prefs");
+        const { poolApi, ...prefs } = mergeImportedPrefs(parsed.prefs, current);
+        if (poolApi) {
+          await applyPoolApi(poolApi);
+        }
+        await invoke("set_app_prefs", { prefs: poolApi ? { ...prefs, poolApi } : prefs });
+        if (parsed.pool) await invoke("set_dispatch_pool", { items: parsed.pool });
+        if (parsed.pools.length) {
+          const restored = await invoke<PoolMeta[]>("restore_pools", { pools: parsed.pools.map((p) => p.meta) });
+          const known = new Set(restored.map((p) => p.id));
+          if (parsed.pools.some((p) => !known.has(p.meta.id))) {
+            throw new Error(t("settings_import_pool_limit", { n: MAX_POOLS }));
+          }
+          for (const p of parsed.pools) {
+            if (p.items) await invoke("set_dispatch_pool", { pool: p.meta.id, items: p.items });
+          }
         }
       }
-    } catch { /* browser preview or older backend */ }
+      applySettings(localStorage, parsed.storage, [...ids]);
+    } catch (e) {
+      const error = String(e).slice(0, 160);
+      setStatusText("data-status", () => t("settings_import_failed", { error }));
+      void this.loadBackend();
+      return;
+    }
     location.reload();
   }
 
