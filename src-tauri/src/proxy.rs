@@ -176,7 +176,7 @@ pub(crate) fn from_columns(parts: &[String], default_proto: &str) -> Option<(Str
                 .filter(|(h, p)| !h.is_empty() && valid_port(p))
             {
                 if !b.is_empty() && !c.is_empty() {
-                    return build_url(def, Some(&format!("{b}:{c}")), host, port);
+                    return build_url(def, Some(&column_userinfo(b, c)), host, port);
                 }
             }
             None
@@ -189,9 +189,9 @@ pub(crate) fn from_columns(parts: &[String], default_proto: &str) -> Option<(Str
             }
             if let Some(host_first) = four_columns_host_first(&p) {
                 return if host_first {
-                    build_url(def, Some(&format!("{}:{}", p[2], p[3])), p[0], p[1])
+                    build_url(def, Some(&column_userinfo(p[2], p[3])), p[0], p[1])
                 } else {
-                    build_url(def, Some(&format!("{}:{}", p[0], p[1])), p[2], p[3])
+                    build_url(def, Some(&column_userinfo(p[0], p[1])), p[2], p[3])
                 };
             }
             None
@@ -201,7 +201,7 @@ pub(crate) fn from_columns(parts: &[String], default_proto: &str) -> Option<(Str
             if is_proto_name(p[0]) && valid_port(p[2]) {
                 return build_url(
                     &canonical_scheme(p[0]),
-                    Some(&format!("{}:{}", p[3], p[4])),
+                    Some(&column_userinfo(p[3], p[4])),
                     p[1],
                     p[2],
                 );
@@ -210,6 +210,12 @@ pub(crate) fn from_columns(parts: &[String], default_proto: &str) -> Option<(Str
         }
         _ => None,
     }
+}
+
+/// Separate login/password columns are literal text, even when they contain
+/// percent sequences that would be escapes in a URL.
+fn column_userinfo(user: &str, pass: &str) -> String {
+    format!("{}:{}", user.replace('%', "%25"), pass.replace('%', "%25"))
 }
 
 /// `user:pass` as a URL may carry it. Passwords from column formats hold
@@ -425,7 +431,7 @@ pub(crate) fn normalize_proxy(raw: &str, default_proto: &str) -> Option<(String,
                     return build_url(&scheme, userinfo.as_deref(), &host, tail[1]);
                 }
                 if tail.len() == 4 && userinfo.is_none() {
-                    let u = format!("{}:{}", tail[2], tail[3]);
+                    let u = column_userinfo(tail[2], tail[3]);
                     return build_url(&scheme, Some(&u), &host, tail[1]);
                 }
             }
@@ -479,10 +485,10 @@ pub(crate) fn normalize_proxy(raw: &str, default_proto: &str) -> Option<(String,
             if let Some(host_first) = four_columns_host_first(&parts) {
                 let scheme = scheme_for();
                 return if host_first {
-                    let u = format!("{}:{}", parts[2], parts[3]);
+                    let u = column_userinfo(parts[2], parts[3]);
                     build_url(&scheme, Some(&u), parts[0], parts[1])
                 } else {
-                    let u = format!("{}:{}", parts[0], parts[1]);
+                    let u = column_userinfo(parts[0], parts[1]);
                     build_url(&scheme, Some(&u), parts[2], parts[3])
                 };
             }

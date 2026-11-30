@@ -48,6 +48,20 @@ fn seller_and_reverse_formats() {
 }
 
 #[test]
+fn column_passwords_keep_literal_percent_sequences() {
+    let (from_columns, _) = normalize_proxy("1.2.3.4:8080:user:pass%41", "http").unwrap();
+    assert_eq!(
+        parse_upstream_url(&from_columns).unwrap().4.as_deref(),
+        Some("pass%41")
+    );
+    let (from_url, _) = normalize_proxy("http://user:pass%41@1.2.3.4:8080", "http").unwrap();
+    assert_eq!(
+        parse_upstream_url(&from_url).unwrap().4.as_deref(),
+        Some("passA")
+    );
+}
+
+#[test]
 fn numeric_passwords_keep_column_order() {
     let expected = Some(("http://user:1234@1.2.3.4:9090".into(), "HTTP".into()));
     assert_eq!(norm("user:1234:1.2.3.4:9090", "http"), expected);
