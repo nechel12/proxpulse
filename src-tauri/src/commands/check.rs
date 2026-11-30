@@ -1,3 +1,4 @@
+use crate::netguard::{build_guarded_client, validate_public_url};
 use crate::tls::tls_via_proxy;
 use crate::*;
 use std::collections::{HashMap, HashSet};
@@ -112,6 +113,7 @@ impl CheckConfig {
                 self.judge_mode
                     && u.get(..7)
                         .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    && reqwest::Url::parse(u).is_ok_and(|url| validate_public_url(&url).is_ok())
             });
         self
     }
@@ -162,7 +164,11 @@ pub(crate) fn dead_result(raw: String, proto: String, attempts: u32, err: String
         url: raw.clone(),
         proxy: raw,
         proto,
-        alive: false,
+        transport_reachable: None,
+        target_response_valid: None,
+        target_confirmed: None,
+        judge_status: JudgeStatus::NotChecked,
+        legacy_alive: None,
         latency_ms: None,
         jitter_ms: None,
         success_rate: 0.0,
@@ -194,6 +200,8 @@ pub(crate) enum CheckEvent {
     Result(Box<ProxyResult>),
     /// The judge's key came over plain HTTP, sent at most once per run.
     KeyOverHttp,
+    /// `/key` offered a key different from this origin's saved fingerprint.
+    KeyUntrusted,
     /// No proxy was alive and the check server did not answer directly
     /// either: the run says nothing about the proxies. Sent before `Done`.
     Unreachable,
@@ -298,7 +306,7 @@ impl Expect {
             .next()
             .unwrap_or("")
             .trim_end_matches('/');
-        if path.ends_with("generate_204") {
+        if path.rsplit('/').next() == Some("generate_204") {
             Self::NoContent
         } else if judge {
             Self::Judge
@@ -345,13 +353,6 @@ pub(crate) fn judge_busy(status: u16, body: &str) -> bool {
     matches!(status, 429 | 503 | 504)
         && serde_json::from_str::<serde_json::Value>(body)
             .is_ok_and(|v| v.get("error").is_some_and(|e| e.is_string()))
-}
-
-/// Whether the proxy could see a judge request and alter its answer. A
-/// redirect to HTTPS (some hosts force it) hides them again, so the final URL
-/// counts as well as the requested one.
-pub(crate) fn answered_in_clear(requested: &str, final_url: &str) -> bool {
-    !is_tls_target(requested) && !is_tls_target(final_url)
 }
 
 pub(crate) fn candidate_budget(timeout: Duration, repeats: usize, flags: &CheckFlags) -> Duration {
@@ -410,10 +411,16 @@ struct Run {
     cancel: Arc<AtomicBool>,
 }
 
-async fn check_candidate(run: &Run, raw: String, url: String, proto: String) -> ProxyResult {
+async fn check_candidate(
+    run: &Run,
+    raw: String,
+    url: String,
+    proto: String,
+    public_only: bool,
+) -> ProxyResult {
     // The budget bounds the deep stages from inside (they are skipped when it
-    // runs out), so a proxy measured alive stays alive. The outer ceiling
-    // is only a safety net for a step that ignores its own timeout.
+    // runs out), so a proxy with a confirmed target stays confirmed. The outer
+    // ceiling is only a safety net for a step that ignores its own timeout.
     let budget = candidate_budget(run.timeout, run.repeats, &run.flags);
     let deadline = tokio::time::Instant::now() + budget;
     let raw_fb = raw.clone();
@@ -421,15 +428,23 @@ async fn check_candidate(run: &Run, raw: String, url: String, proto: String) -> 
     let url_fb = url.clone();
     let mut r = match tokio::time::timeout(
         budget + run.timeout,
-        check_candidate_inner(run, raw, url, proto, deadline),
+        check_candidate_inner(run, raw, url, proto, deadline, public_only),
     )
     .await
     {
         Ok(r) => r,
-        Err(_) => dead_result(raw_fb, proto_fb, 0, "timeout".to_string()),
+        Err(_) => {
+            let mut r = dead_result(raw_fb, proto_fb, 0, "timeout".to_string());
+            r.judge_status = if run.flags.judge {
+                JudgeStatus::Unavailable
+            } else {
+                JudgeStatus::NotConfigured
+            };
+            r
+        }
     };
-    // Dead results keep the normalized URL as well: the history keys a proxy
-    // by it, so `1.2.3.4:80` alive and dead must land on one entry.
+    // Unconfirmed results keep the normalized URL as well: the history keys a
+    // proxy by it, so all outcomes must land on one entry.
     r.url = url_fb;
     r
 }
@@ -440,6 +455,7 @@ async fn check_candidate_inner(
     url: String,
     proto: String,
     deadline: tokio::time::Instant,
+    public_only: bool,
 ) -> ProxyResult {
     let Run {
         test_url,
@@ -451,24 +467,67 @@ async fn check_candidate_inner(
         cancel,
     } = run;
     let (test_url, timeout, repeats) = (test_url.as_str(), *timeout, *repeats);
+    let pinned_proxy = if public_only {
+        let proxy_url = reqwest_proxy_url(&url)
+            .ok()
+            .and_then(|u| reqwest::Url::parse(&u).ok());
+        let Some((host, port)) = proxy_url
+            .as_ref()
+            .and_then(|u| u.host_str().zip(u.port_or_known_default()))
+        else {
+            return dead_result(raw, proto, 0, "invalid proxy URL".into());
+        };
+        let host = host.trim_matches(['[', ']']).to_string();
+        let resolve = crate::netguard::resolve_public_addresses(&host, port);
+        match tokio::time::timeout(timeout, resolve).await {
+            Ok(Ok(addrs)) => Some((host, addrs)),
+            Ok(Err(e)) => return dead_result(raw, proto, 0, e),
+            Err(_) => return dead_result(raw, proto, 0, "proxy DNS timeout".into()),
+        }
+    } else {
+        None
+    };
+    let mut transport_reachable = None;
     // stage 1: fast tcp precheck
     if flags.precheck {
         if let Some((h, p)) = host_port_of_url(&url) {
-            let r =
-                tokio::time::timeout(flags.precheck_timeout, TcpStream::connect((h.as_str(), p)))
-                    .await;
-            let ok = matches!(r, Ok(Ok(_)));
-            if !ok {
-                let err = match r {
-                    Ok(Err(e)) => io_error(&e),
-                    _ => "timeout".to_string(),
-                };
-                return dead_result(raw, proto, 0, err);
+            let connect = async {
+                if let Some((_, addrs)) = &pinned_proxy {
+                    TcpStream::connect(addrs.as_slice()).await
+                } else {
+                    TcpStream::connect((h.as_str(), p)).await
+                }
+            };
+            let r = tokio::time::timeout(flags.precheck_timeout, connect).await;
+            match r {
+                Ok(Ok(_)) => transport_reachable = Some(true),
+                Ok(Err(e)) => {
+                    let mut out = dead_result(raw, proto, 0, io_error(&e));
+                    out.transport_reachable = Some(false);
+                    out.judge_status = if flags.judge {
+                        JudgeStatus::NotChecked
+                    } else {
+                        JudgeStatus::NotConfigured
+                    };
+                    return out;
+                }
+                Err(_) => {
+                    let mut out = dead_result(raw, proto, 0, "timeout".to_string());
+                    out.judge_status = if flags.judge {
+                        JudgeStatus::NotChecked
+                    } else {
+                        JudgeStatus::NotConfigured
+                    };
+                    return out;
+                }
             }
         }
     }
 
-    let client = match build_client(Some(&url), timeout, false) {
+    let proxy_addresses = pinned_proxy
+        .as_ref()
+        .map(|(host, addrs)| (host.as_str(), addrs.as_slice()));
+    let client = match build_check_client(Some(&url), timeout, true, flags.judge, proxy_addresses) {
         Ok(c) => c,
         Err(e) => return dead_result(raw, proto, 0, e),
     };
@@ -476,75 +535,176 @@ async fn check_candidate_inner(
     // HTTP judge: pass our direct IP so the judge can detect leaks, and a
     // nonce the judge signs. An HTTPS judge cannot see proxy headers, so it
     // gets no reason to learn our IP.
-    let nonce = judge_sig::new_nonce();
+    let expect = Expect::for_url(test_url, flags.judge);
+    let signed_http = expect == Expect::Judge && !is_tls_target(test_url);
+    // A plaintext 204 can show reachability, but only HTTPS can authenticate
+    // the Fast endpoint: its empty response has no Judge signature.
+    let http_fast = flags.judge && expect == Expect::NoContent && !is_tls_target(test_url);
+    let unsigned_judge_url =
+        (flags.judge && !signed_http).then(|| judge_sig::judge_query(test_url, None, None));
+    let unsigned_url = unsigned_judge_url.as_deref().unwrap_or(test_url);
     let direct_ip = baseline.direct_ip.as_deref().unwrap_or("");
-    let req_url = if flags.judge && !is_tls_target(test_url) {
-        judge_sig::judge_query(test_url, Some(direct_ip), &nonce)
-    } else {
-        test_url.to_string()
-    };
 
     let mut latencies: Vec<u64> = Vec::new();
     let mut first_body: Option<String> = None;
-    let mut first_sig: Option<String> = None;
-    let mut first_in_clear = false;
+    let mut unverified_sample = None;
     let mut last_err: Option<String> = None;
-    let expect = Expect::for_url(test_url, flags.judge);
-
+    let mut target_response_valid = None;
+    let mut target_confirmed = None;
+    let mut judge_status = if flags.judge {
+        JudgeStatus::NotChecked
+    } else {
+        JudgeStatus::NotConfigured
+    };
     for _ in 0..repeats {
         if cancel.load(Ordering::Relaxed) {
             last_err = Some("cancelled".to_string());
             break;
         }
+        let signed_request = signed_http.then(|| {
+            let nonce = judge_sig::new_nonce();
+            let url = judge_sig::judge_query(test_url, Some(direct_ip), Some(&nonce));
+            (nonce, url)
+        });
+        let request_url = signed_request
+            .as_ref()
+            .map_or(unsigned_url, |(_, url)| url.as_str());
         let start = Instant::now();
-        match client.get(&req_url).send().await {
+        match client.get(request_url).send().await {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let ms = start.elapsed().as_millis() as u64;
+                transport_reachable = Some(true);
                 if flags.judge && matches!(status, 429 | 503 | 504) {
                     let body = read_body_capped(r, BODY_LIMIT_SMALL)
                         .await
                         .unwrap_or_default();
-                    last_err = Some(if judge_busy(status, &body) {
-                        format!("judge busy (http {status})")
+                    if judge_busy(status, &body) {
+                        last_err = Some(format!("judge busy (http {status})"));
+                        if latencies.is_empty() {
+                            judge_status = JudgeStatus::Busy;
+                        }
+                    } else {
+                        last_err = Some(format!("http {status}"));
+                        if latencies.is_empty() {
+                            target_response_valid = Some(false);
+                            target_confirmed = Some(false);
+                            judge_status = JudgeStatus::Unavailable;
+                        }
+                    }
+                    continue;
+                }
+                if status == 407 {
+                    last_err = Some("http 407".to_string());
+                    if latencies.is_empty() && flags.judge {
+                        judge_status = JudgeStatus::Unavailable;
+                    }
+                    continue;
+                }
+                if !(200..300).contains(&status) || !expect.status_ok(status) {
+                    last_err = Some(if (200..300).contains(&status) {
+                        format!("unexpected answer (http {status})")
                     } else {
                         format!("http {status}")
                     });
-                    continue;
-                }
-                if !(200..300).contains(&status) {
-                    last_err = Some(format!("http {status}"));
-                    continue;
-                }
-                if !expect.status_ok(status) {
-                    last_err = Some(format!("unexpected answer (http {status})"));
-                    continue;
-                }
-                if first_body.is_none() {
-                    let sig = signature_header(&r);
-                    let in_clear = answered_in_clear(&req_url, r.url().as_str());
-                    match read_body_capped(r, BODY_LIMIT_PAGE).await {
-                        Ok(b) if expect.body_ok(&b) => {
-                            first_sig = sig;
-                            first_in_clear = in_clear;
-                            first_body = Some(b);
+                    if latencies.is_empty() {
+                        target_response_valid = Some(false);
+                        target_confirmed = Some(false);
+                        if flags.judge {
+                            judge_status = JudgeStatus::Unavailable;
                         }
+                    }
+                    continue;
+                }
+                let signature = if signed_http {
+                    signature_header(&r)
+                } else {
+                    None
+                };
+                let body = if expect.checks_body()
+                    || (expect != Expect::NoContent && first_body.is_none())
+                {
+                    match read_body_capped(r, BODY_LIMIT_PAGE).await {
+                        Ok(b) if expect.body_ok(&b) => Some(b),
                         Ok(_) => {
                             last_err = Some("unexpected answer".to_string());
+                            if latencies.is_empty() {
+                                target_response_valid = Some(false);
+                                target_confirmed = Some(false);
+                                if flags.judge {
+                                    judge_status = JudgeStatus::Invalid;
+                                }
+                            }
                             continue;
                         }
                         Err(e) if expect.checks_body() => {
+                            let timed_out = e == "timeout";
                             last_err = Some(e);
+                            if latencies.is_empty() {
+                                if !timed_out {
+                                    target_response_valid = Some(false);
+                                    target_confirmed = Some(false);
+                                }
+                                if flags.judge {
+                                    judge_status = if timed_out {
+                                        JudgeStatus::Unavailable
+                                    } else {
+                                        JudgeStatus::Invalid
+                                    };
+                                }
+                            }
                             continue;
                         }
-                        Err(_) => {}
+                        Err(_) => None,
                     }
+                } else {
+                    None
+                };
+                if let Some(body) = body {
+                    if let Some((nonce, _)) = &signed_request {
+                        use judge_sig::SignatureCheck;
+                        let check = check_answer_signature(
+                            baseline,
+                            nonce,
+                            direct_ip,
+                            body.as_bytes(),
+                            signature.as_deref(),
+                        )
+                        .await;
+                        if check != SignatureCheck::Valid {
+                            if unverified_sample.is_none() || check == SignatureCheck::Invalid {
+                                unverified_sample = Some((body, check, ms));
+                            }
+                            continue;
+                        }
+                    }
+                    first_body.get_or_insert(body);
+                }
+                target_response_valid = Some(true);
+                target_confirmed = (!http_fast).then_some(true);
+                if flags.judge {
+                    judge_status = if signed_http {
+                        JudgeStatus::Verified
+                    } else if http_fast {
+                        JudgeStatus::Unverified
+                    } else {
+                        JudgeStatus::NotChecked
+                    };
                 }
                 latencies.push(ms);
                 last_err = None;
             }
             Err(e) => {
+                if !e.is_timeout() && e.is_connect() && transport_reachable != Some(true) {
+                    transport_reachable = Some(false);
+                }
                 last_err = Some(request_error(&e));
+                if latencies.is_empty()
+                    && flags.judge
+                    && matches!(judge_status, JudgeStatus::NotChecked)
+                {
+                    judge_status = JudgeStatus::Unavailable;
+                }
             }
         }
     }
@@ -552,12 +712,32 @@ async fn check_candidate_inner(
     let attempts = repeats as u32;
     let successes = latencies.len() as u32;
     if successes == 0 {
-        return dead_result(
+        let mut out = dead_result(
             raw,
             proto,
             attempts,
             last_err.unwrap_or_else(|| "failed".to_string()),
         );
+        out.transport_reachable = transport_reachable;
+        out.target_response_valid = target_response_valid;
+        out.target_confirmed = target_confirmed;
+        out.judge_status = judge_status;
+        if let Some((body, check, latency)) = unverified_sample {
+            let invalid = check == judge_sig::SignatureCheck::Invalid;
+            out.target_response_valid = Some(true);
+            out.target_confirmed = invalid.then_some(false);
+            out.judge_status = if invalid {
+                JudgeStatus::Invalid
+            } else {
+                JudgeStatus::Unverified
+            };
+            out.latency_ms = Some(latency);
+            out.error = None;
+            let proxy_sha = try_parse_judge_body(&mut out, &body);
+            apply_judge_integrity(&mut out, baseline, check, proxy_sha.as_deref());
+            forget_judge_answer(&mut out);
+        }
+        return out;
     }
 
     let avg = latencies.iter().sum::<u64>() / latencies.len() as u64;
@@ -572,10 +752,14 @@ async fn check_candidate_inner(
         proxy: raw.clone(),
         url: url.clone(),
         proto,
-        alive: true,
+        transport_reachable,
+        target_response_valid,
+        target_confirmed,
+        judge_status,
+        legacy_alive: None,
         latency_ms: Some(avg),
         jitter_ms: jitter,
-        success_rate,
+        success_rate: if http_fast { 0.0 } else { success_rate },
         attempts,
         ip: None,
         country: None,
@@ -595,24 +779,19 @@ async fn check_candidate_inner(
         dnsbl: None,
     };
 
-    let mut trust_judge_geo = true;
+    if http_fast {
+        return res;
+    }
     if let Some(b) = first_body {
         if flags.judge {
             let proxy_sha = try_parse_judge_body(&mut res, &b);
-            if first_in_clear {
-                let check = check_answer_signature(
+            if signed_http {
+                apply_judge_integrity(
+                    &mut res,
                     baseline,
-                    &nonce,
-                    direct_ip,
-                    b.as_bytes(),
-                    first_sig.as_deref(),
-                )
-                .await;
-                trust_judge_geo = check == judge_sig::SignatureCheck::Valid;
-                apply_judge_integrity(&mut res, baseline, check, proxy_sha.as_deref());
-                if !trust_judge_geo {
-                    forget_judge_answer(&mut res);
-                }
+                    judge_sig::SignatureCheck::Valid,
+                    proxy_sha.as_deref(),
+                );
             } else {
                 // Inside a TLS tunnel the proxy can neither add headers nor
                 // change the body: "elite" would be a guess, not a result.
@@ -627,10 +806,8 @@ async fn check_candidate_inner(
     // a geo lookup for the default generate_204 URL.
     // Keyed by the normalized URL without credentials: raw column formats
     // (`host:port:user:pass`) would put the password into the key.
-    if trust_judge_geo {
-        if let Some(entry) = geo_cache.get(&geo_key(&url)) {
-            apply_cached_geo(&mut res, entry);
-        }
+    if let Some(entry) = geo_cache.get(&geo_key(&url)) {
+        apply_cached_geo(&mut res, entry);
     }
     // deep stages run concurrently: worst case ~1 timeout instead of 4 in a row
     if !flags.judge && !cancel.load(Ordering::Relaxed) {
@@ -681,7 +858,7 @@ async fn check_candidate_inner(
             within(
                 deadline,
                 gated(want_tls, &TLS_SEM, async {
-                    Some(tls_via_proxy(&url_c, timeout, cert_fp.as_deref()).await)
+                    Some(tls_via_proxy(&url_c, timeout, cert_fp.as_deref(), public_only).await)
                 })
             ),
         );
@@ -703,6 +880,8 @@ async fn check_candidate_inner(
     }
     if let Some(http_url) = flags.judge_http.as_deref() {
         if is_tls_target(test_url) && !cancel.load(Ordering::Relaxed) {
+            res.judge_status = JudgeStatus::Unavailable;
+            let nonce = judge_sig::new_nonce();
             let asked = judge_over_http(&client, http_url, &nonce, direct_ip, baseline, &mut res);
             if tokio::time::timeout_at(deadline, asked).await.is_err() {
                 res.skipped.push("anon".to_string());
@@ -780,7 +959,7 @@ pub(crate) async fn probe_sites(client: &reqwest::Client, sites: &[String]) -> V
     out.into_iter().map(|(_, p)| p).collect()
 }
 
-/// The result when no candidate worked: the only one tried as it is, or
+/// The result when no candidate is usable: the only one tried as it is, or
 /// both errors of the http+socks5 mode in one ("http: … / socks5: …").
 fn none_worked(raw: String, mut dead: Vec<ProxyResult>) -> ProxyResult {
     if dead.len() < 2 {
@@ -791,15 +970,50 @@ fn none_worked(raw: String, mut dead: Vec<ProxyResult>) -> ProxyResult {
     let error = |r: &ProxyResult| r.error.clone().unwrap_or_default();
     let mut combined = format!("http: {} / socks5: {}", error(&dead[0]), error(&dead[1]));
     truncate_utf8(&mut combined, 120);
+    let evidence = |field: fn(&ProxyResult) -> Option<bool>| {
+        let values: Vec<Option<bool>> = dead.iter().map(field).collect();
+        if values.contains(&Some(true)) {
+            Some(true)
+        } else if values.iter().all(|v| *v == Some(false)) {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    let transport_reachable = evidence(|r| r.transport_reachable);
+    let target_response_valid = evidence(|r| r.target_response_valid);
+    let invalid = dead.iter().any(|r| r.judge_status == JudgeStatus::Invalid);
+    let target_confirmed = if invalid {
+        Some(false)
+    } else {
+        evidence(|r| r.target_confirmed)
+    };
+    let judge_status = if invalid {
+        JudgeStatus::Invalid
+    } else {
+        [
+            JudgeStatus::Unverified,
+            JudgeStatus::Busy,
+            JudgeStatus::Unavailable,
+            JudgeStatus::NotChecked,
+            JudgeStatus::NotConfigured,
+            JudgeStatus::Verified,
+        ]
+        .into_iter()
+        .find(|status| dead.iter().any(|r| r.judge_status == *status))
+        .unwrap_or_default()
+    };
     let first = dead.swap_remove(0);
     let mut out = dead_result(raw, "HTTP/SOCKS5".to_string(), first.attempts, combined);
-    // Keyed like the alive results, by a normalized URL: the raw line would
-    // split the history and, as `host:port:user:pass`, put the password
-    // into it.
     out.url = first.url;
+    out.transport_reachable = transport_reachable;
+    out.target_response_valid = target_response_valid;
+    out.target_confirmed = target_confirmed;
+    out.judge_status = judge_status;
     out
 }
 
+#[cfg(test)]
 pub(crate) async fn run_checks(
     proxies: Vec<String>,
     cfg: CheckConfig,
@@ -807,21 +1021,45 @@ pub(crate) async fn run_checks(
     cancel: Arc<AtomicBool>,
     on_result: Option<&Channel<CheckEvent>>,
 ) -> Result<Vec<ProxyResult>, String> {
-    run_checks_reporting(proxies, cfg, geo_cache, cancel, on_result, None).await
+    run_checks_reporting(
+        proxies.into_iter().map(CheckInput::from).collect(),
+        cfg,
+        geo_cache,
+        cancel,
+        on_result,
+        None,
+        Arc::new(crate::judge_trust::JudgeTrustState::default()),
+    )
+    .await
 }
 
 /// Called with (done, total) after every finished proxy.
 pub(crate) type Progress<'a> = &'a (dyn Fn(usize, usize) + Sync);
 
+pub(crate) struct CheckInput {
+    pub(crate) raw: String,
+    pub(crate) public_only: bool,
+}
+
+impl From<String> for CheckInput {
+    fn from(raw: String) -> Self {
+        Self {
+            raw,
+            public_only: false,
+        }
+    }
+}
+
 /// [`run_checks`] that also reports progress: a scheduled check has no
 /// result channel to count on.
 pub(crate) async fn run_checks_reporting(
-    proxies: Vec<String>,
+    proxies: Vec<CheckInput>,
     cfg: CheckConfig,
     geo_cache: Vec<GeoCacheEntry>,
     cancel: Arc<AtomicBool>,
     on_result: Option<&Channel<CheckEvent>>,
     on_progress: Option<Progress<'_>>,
+    key_trust: Arc<crate::judge_trust::JudgeTrustState>,
 ) -> Result<Vec<ProxyResult>, String> {
     let cfg = cfg.sanitized();
     let flags = cfg.flags();
@@ -835,11 +1073,13 @@ pub(crate) async fn run_checks_reporting(
     if !is_http_url(&test_url) {
         return Err("test url must start with http(s)://".to_string());
     }
+    let test_target = reqwest::Url::parse(&test_url).map_err(|_| "bad test url".to_string())?;
+    validate_public_url(&test_target)?;
 
-    let mut jobs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut jobs = Vec::new();
     let mut seen = HashSet::new();
     let mut seen_urls = HashSet::new();
-    for raw in proxies {
+    for CheckInput { raw, public_only } in proxies {
         let t = raw.trim().to_string();
         if t.is_empty() || !seen.insert(t.clone()) {
             continue;
@@ -851,7 +1091,7 @@ pub(crate) async fn run_checks_reporting(
         if was_valid && cands.is_empty() {
             continue;
         }
-        jobs.push((t, cands));
+        jobs.push((t, cands, public_only));
         if jobs.len() >= 20_000 {
             break;
         }
@@ -877,7 +1117,7 @@ pub(crate) async fn run_checks_reporting(
                 match &judge_url {
                     Some(u) => tokio::join!(
                         fetch_direct_judge_sha(u, timeout),
-                        judge_sig::fetch_key(u, timeout, false)
+                        crate::judge_trust::fetch_trusted_key(&key_trust, u, timeout, false)
                     ),
                     None => (None, judge_sig::KeyLookup::NotSigned),
                 }
@@ -893,12 +1133,30 @@ pub(crate) async fn run_checks_reporting(
     baseline_inner.judge_content_sha = judge_sha;
     baseline_inner.judge_key = judge_key;
     baseline_inner.judge_key_source = judge_url.map(|u| (u, timeout));
+    baseline_inner.judge_key_trust = Some(key_trust);
     let baseline = Arc::new(baseline_inner);
     let warned_key_over_http = judge_sig::key_over_http(&baseline.judge_key);
     if warned_key_over_http {
         if let Some(ch) = on_result {
             let _ = ch.send(CheckEvent::KeyOverHttp);
         }
+    }
+    let warned_key_untrusted =
+        crate::judge_trust::JudgeTrustState::is_untrusted(&baseline.judge_key);
+    if warned_key_untrusted {
+        if let Some(ch) = on_result {
+            let _ = ch.send(CheckEvent::KeyUntrusted);
+        } else {
+            return Err(
+                "Judge signing key is untrusted; confirm the key before checking the pool".into(),
+            );
+        }
+    }
+    if on_result.is_none()
+        && baseline.judge_key_source.is_some()
+        && !matches!(baseline.judge_key, judge_sig::KeyLookup::Key(_))
+    {
+        return Err("Judge did not provide a usable signing key; the pool was not changed".into());
     }
 
     let run = Arc::new(Run {
@@ -915,7 +1173,7 @@ pub(crate) async fn run_checks_reporting(
     let mut task_raw: HashMap<tokio::task::Id, String> = HashMap::new();
     let total = jobs.len();
 
-    for (raw, cands) in jobs {
+    for (raw, cands, public_only) in jobs {
         if cands.is_empty() {
             let raw_key = raw.clone();
             let r = dead_result(raw, "BAD".to_string(), 0, "bad format".to_string());
@@ -928,15 +1186,16 @@ pub(crate) async fn run_checks_reporting(
         let raw_key = raw.clone();
         let handle = set.spawn(async move {
             let _p = sem_c.acquire_owned().await.unwrap();
-            // The http+socks5 mode gives two candidates: the first that
-            // works is the result.
+            // The http+socks5 mode gives two candidates: the first with a
+            // confirmed target and no authentication failure is the result.
             let mut dead = Vec::new();
             for (url, proto) in &cands {
                 if !dead.is_empty() && run.cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let r = check_candidate(&run, raw.clone(), url.clone(), proto.clone()).await;
-                if r.alive {
+                let r = check_candidate(&run, raw.clone(), url.clone(), proto.clone(), public_only)
+                    .await;
+                if r.target_usable() {
                     return r;
                 }
                 dead.push(r);
@@ -999,8 +1258,29 @@ pub(crate) async fn run_checks_reporting(
             let _ = ch.send(CheckEvent::KeyOverHttp);
         }
     }
+    let late_key_untrusted = baseline
+        .judge_key_retry
+        .get()
+        .is_some_and(crate::judge_trust::JudgeTrustState::is_untrusted);
+    if late_key_untrusted && !warned_key_untrusted {
+        if let Some(ch) = on_result {
+            let _ = ch.send(CheckEvent::KeyUntrusted);
+        } else {
+            return Err(
+                "Judge signing key is untrusted; confirm the key before checking the pool".into(),
+            );
+        }
+    }
+    if on_result.is_none()
+        && baseline
+            .judge_key_retry
+            .get()
+            .is_some_and(|key| !matches!(key, judge_sig::KeyLookup::Key(_)))
+    {
+        return Err("Judge did not provide a usable signing key; the pool was not changed".into());
+    }
     out.sort_by(|a, b| {
-        b.alive.cmp(&a.alive).then(
+        b.target_usable().cmp(&a.target_usable()).then(
             a.latency_ms
                 .unwrap_or(u64::MAX)
                 .cmp(&b.latency_ms.unwrap_or(u64::MAX)),
@@ -1026,12 +1306,16 @@ pub(crate) async fn check_proxies(
     state.cancel.store(false, Ordering::SeqCst);
     let probe = config.clone().sanitized();
 
-    let results = run_checks(
-        proxies,
+    let results = run_checks_reporting(
+        proxies.into_iter().map(CheckInput::from).collect(),
         config,
         geo_cache.unwrap_or_default(),
         state.cancel.clone(),
         Some(&on_result),
+        None,
+        app.state::<Arc<crate::judge_trust::JudgeTrustState>>()
+            .inner()
+            .clone(),
     )
     .await?;
     // Every proxy dead is more often this machine being offline, or the check
@@ -1040,7 +1324,7 @@ pub(crate) async fn check_proxies(
     let stopped = state.cancel.load(Ordering::SeqCst);
     if !stopped
         && !results.is_empty()
-        && !results.iter().any(|r| r.alive)
+        && !results.iter().any(|r| r.target_usable())
         && !direct_reachable(&probe.test_url, probe.timeout(), probe.judge_mode).await
     {
         let _ = on_result.send(CheckEvent::Unreachable);
@@ -1063,11 +1347,22 @@ pub(crate) fn check_busy(state: State<'_, CheckState>) -> bool {
 /// Whether the check server gives its expected answer without a proxy.
 /// Tells "every proxy is dead" apart from "this machine or target is offline".
 pub(crate) async fn direct_reachable(test_url: &str, timeout: Duration, judge: bool) -> bool {
-    let Ok(client) = build_client(None, timeout, true) else {
+    let Ok(url) = reqwest::Url::parse(test_url.trim()) else {
         return false;
     };
-    let expect = Expect::for_url(test_url, judge);
-    let Ok(r) = client.get(test_url.trim()).send().await else {
+    let Ok(client) = build_guarded_client(&url, timeout).await else {
+        return false;
+    };
+    direct_reachable_with_client(&client, url, judge).await
+}
+
+async fn direct_reachable_with_client(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    judge: bool,
+) -> bool {
+    let expect = Expect::for_url(url.as_str(), judge);
+    let Ok(r) = client.get(url).send().await else {
         return false;
     };
     if !expect.status_ok(r.status().as_u16()) {
@@ -1087,11 +1382,12 @@ pub(crate) async fn check_direct(test_url: String, timeout_ms: u64) -> Result<u6
     if !is_http_url(&test_url) {
         return Err("test url must start with http(s)://".to_string());
     }
+    let url = reqwest::Url::parse(&test_url).map_err(|_| "bad test url".to_string())?;
     let timeout = Duration::from_millis(timeout_ms.clamp(TIMEOUT_MS.0, TIMEOUT_MS.1));
-    let client = build_client(None, timeout, true).map_err(|e| e.to_string())?;
+    let client = build_guarded_client(&url, timeout).await?;
     let start = Instant::now();
     let r = client
-        .get(test_url)
+        .get(url)
         .send()
         .await
         .map_err(|e| request_error(&e))?;
@@ -1145,6 +1441,15 @@ mod hostile_proxy_tests {
     }
 
     async fn through_mock(status: &'static str, body: &'static str, cached: bool) -> ProxyResult {
+        through_mock_with_key(status, body, cached, judge_sig::KeyLookup::NotSigned).await
+    }
+
+    async fn through_mock_with_key(
+        status: &'static str,
+        body: &'static str,
+        cached: bool,
+        key: judge_sig::KeyLookup,
+    ) -> ProxyResult {
         let (addr, server) = mock(status, body).await;
         let cfg = CheckConfig {
             test_url: "http://judge.invalid/judge".to_string(),
@@ -1184,12 +1489,13 @@ mod hostile_proxy_tests {
             baseline: Arc::new(Baseline {
                 direct_ip: Some("203.0.113.7".to_string()),
                 judge_content_sha: Some(HASH.to_string()),
+                judge_key: key,
                 ..Baseline::default()
             }),
             geo_cache,
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        let result = check_candidate(&run, addr.to_string(), url, "HTTP".to_string()).await;
+        let result = check_candidate(&run, addr.to_string(), url, "HTTP".to_string(), false).await;
         server.await.unwrap();
         result
     }
@@ -1197,12 +1503,20 @@ mod hostile_proxy_tests {
     #[tokio::test]
     async fn busy_and_partial_judge_answers_are_not_successful() {
         let busy = through_mock("503 Service Unavailable", r#"{"error":"busy"}"#, false).await;
-        assert!(!busy.alive);
+        assert!(!busy.target_usable());
+        assert_eq!(busy.transport_reachable, Some(true));
+        assert_eq!(busy.target_response_valid, None);
+        assert_eq!(busy.target_confirmed, None);
+        assert_eq!(busy.judge_status, JudgeStatus::Busy);
         assert_eq!(busy.latency_ms, None);
         assert_eq!(busy.error.as_deref(), Some("judge busy (http 503)"));
 
         let partial = through_mock("200 OK", r#"{"ip":"198.51.100.8"}"#, false).await;
-        assert!(!partial.alive);
+        assert!(!partial.target_usable());
+        assert_eq!(partial.transport_reachable, Some(true));
+        assert_eq!(partial.target_response_valid, Some(false));
+        assert_eq!(partial.target_confirmed, Some(false));
+        assert_eq!(partial.judge_status, JudgeStatus::Invalid);
         assert_eq!(partial.latency_ms, None);
         assert_eq!(partial.error.as_deref(), Some("unexpected answer"));
     }
@@ -1210,7 +1524,12 @@ mod hostile_proxy_tests {
     #[tokio::test]
     async fn unsigned_judge_fields_and_cached_geo_are_not_trusted() {
         let result = through_mock("200 OK", FULL_JUDGE, true).await;
-        assert!(result.alive);
+        assert!(!result.target_usable());
+        assert!(!result.compatibility_alive());
+        assert_eq!(result.transport_reachable, Some(true));
+        assert_eq!(result.target_response_valid, Some(true));
+        assert_eq!(result.target_confirmed, None);
+        assert_eq!(result.judge_status, JudgeStatus::Unverified);
         assert!(result.latency_ms.is_some());
         assert_eq!(result.tamper.as_deref(), Some("unverified"));
         assert_eq!(result.ip, None);
@@ -1224,6 +1543,110 @@ mod hostile_proxy_tests {
     }
 
     #[tokio::test]
+    async fn a_changed_judge_key_is_not_a_confirmed_proxy_failure() {
+        let result =
+            through_mock_with_key("200 OK", FULL_JUDGE, true, judge_sig::KeyLookup::Untrusted)
+                .await;
+        assert_eq!(result.judge_status, JudgeStatus::Unverified);
+        assert_eq!(result.target_confirmed, None);
+        assert_eq!(result.success_rate, 0.0);
+        assert_eq!(result.ip, None);
+        assert!(!result.confirmed_failure());
+    }
+
+    #[tokio::test]
+    async fn invalid_signature_is_a_negative_target_result() {
+        let key = judge_sig::JudgeKey {
+            id: "test".to_string(),
+            public: vec![7; 32],
+            over_tls: false,
+        };
+        let result =
+            through_mock_with_key("200 OK", FULL_JUDGE, true, judge_sig::KeyLookup::Key(key)).await;
+        assert_eq!(result.transport_reachable, Some(true));
+        assert_eq!(result.target_response_valid, Some(true));
+        assert_eq!(result.target_confirmed, Some(false));
+        assert_eq!(result.judge_status, JudgeStatus::Invalid);
+        assert!(!result.compatibility_alive());
+        assert_eq!(result.tamper.as_deref(), Some("modified"));
+        assert_eq!(result.ip, None);
+        assert_eq!(result.country, None);
+        assert_eq!(result.anonymity, None);
+    }
+
+    async fn optional_http_result(
+        status: &'static str,
+        body: &'static str,
+        key: judge_sig::KeyLookup,
+    ) -> ProxyResult {
+        let (addr, server) = mock(status, body).await;
+        let client = crate::http::build_client_no_redirects(Duration::from_secs(2)).unwrap();
+        let baseline = Baseline {
+            direct_ip: Some("203.0.113.7".to_string()),
+            judge_content_sha: Some(HASH.to_string()),
+            judge_key: key,
+            ..Baseline::default()
+        };
+        let mut result = dead_result("http://1.2.3.4:80".into(), "HTTP".into(), 1, String::new());
+        result.transport_reachable = Some(true);
+        result.target_response_valid = Some(true);
+        result.target_confirmed = Some(true);
+        judge_over_http(
+            &client,
+            &format!("http://{addr}/judge"),
+            "0123456789abcdef01234567",
+            "203.0.113.7",
+            &baseline,
+            &mut result,
+        )
+        .await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn optional_http_preserves_https_evidence_unless_authentication_fails() {
+        for (status, body, expected) in [
+            (
+                "503 Service Unavailable",
+                r#"{"error":"busy"}"#,
+                JudgeStatus::Busy,
+            ),
+            ("500 Internal Server Error", "no", JudgeStatus::Unavailable),
+            ("200 OK", FULL_JUDGE, JudgeStatus::Unverified),
+        ] {
+            let result = optional_http_result(status, body, judge_sig::KeyLookup::NotSigned).await;
+            assert_eq!(result.judge_status, expected);
+            assert_eq!(result.target_confirmed, Some(true));
+            assert_eq!(result.target_response_valid, Some(true));
+            assert!(result.target_usable());
+        }
+
+        let key = judge_sig::JudgeKey {
+            id: "test".to_string(),
+            public: vec![7; 32],
+            over_tls: false,
+        };
+        let invalid =
+            optional_http_result("200 OK", FULL_JUDGE, judge_sig::KeyLookup::Key(key)).await;
+        assert_eq!(invalid.judge_status, JudgeStatus::Invalid);
+        assert_eq!(invalid.target_confirmed, Some(false));
+        assert_eq!(invalid.target_response_valid, Some(true));
+        assert!(!invalid.target_usable());
+
+        let malformed = optional_http_result(
+            "200 OK",
+            r#"{"ip":"198.51.100.8"}"#,
+            judge_sig::KeyLookup::NotSigned,
+        )
+        .await;
+        assert_eq!(malformed.judge_status, JudgeStatus::Invalid);
+        assert_eq!(malformed.target_confirmed, Some(false));
+        assert_eq!(malformed.target_response_valid, Some(false));
+        assert!(!malformed.target_usable());
+    }
+
+    #[tokio::test]
     async fn direct_probe_requires_the_expected_judge_body() {
         for (body, expected) in [
             ("<html>Please log in</html>", false),
@@ -1231,10 +1654,73 @@ mod hostile_proxy_tests {
             (FULL_JUDGE, true),
         ] {
             let (addr, server) = mock("200 OK", body).await;
-            let url = format!("http://{addr}/judge");
-            let reachable = direct_reachable(&url, Duration::from_secs(2), true).await;
+            let url = reqwest::Url::parse(&format!("http://{addr}/judge")).unwrap();
+            let client = crate::http::build_client_no_redirects(Duration::from_secs(2)).unwrap();
+            let reachable = direct_reachable_with_client(&client, url, true).await;
             server.await.unwrap();
             assert_eq!(reachable, expected, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn judge_timeout_leaves_target_unknown() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let cfg = CheckConfig {
+            test_url: "http://judge.invalid/judge".to_string(),
+            timeout_ms: 1000,
+            repeats: 1,
+            precheck: false,
+            with_geo: false,
+            with_anonymity: false,
+            with_tamper: false,
+            with_tls: false,
+            judge_mode: true,
+            ..CheckConfig::default()
+        }
+        .sanitized();
+        let run = Run {
+            test_url: cfg.test_url.clone(),
+            timeout: cfg.timeout(),
+            repeats: cfg.repeats,
+            flags: cfg.flags(),
+            baseline: Arc::new(Baseline::default()),
+            geo_cache: HashMap::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let result = check_candidate(
+            &run,
+            addr.to_string(),
+            format!("http://{addr}"),
+            "HTTP".to_string(),
+            false,
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.error.as_deref(), Some("timeout"));
+        assert_eq!(result.transport_reachable, None);
+        assert_eq!(result.target_response_valid, None);
+        assert_eq!(result.target_confirmed, None);
+        assert_eq!(result.judge_status, JudgeStatus::Unavailable);
+        assert!(!result.confirmed_failure());
+        assert!(!result.compatibility_alive());
+    }
+
+    #[tokio::test]
+    async fn private_direct_requests_are_blocked() {
+        let (addr, server) = mock("200 OK", FULL_JUDGE).await;
+        let url = format!("http://{addr}/judge");
+        assert!(!direct_reachable(&url, Duration::from_secs(2), true).await);
+        assert_eq!(
+            check_direct(url, 1000).await.unwrap_err(),
+            "private address"
+        );
+        server.abort();
     }
 }

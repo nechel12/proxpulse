@@ -3,7 +3,8 @@
 //! the answer; the judge signs the body together with our nonce and
 //! direct IP, so a rewritten or replayed answer is caught here.
 
-use crate::http::{build_client_no_redirects, read_body_capped, BODY_LIMIT_SMALL};
+use crate::http::{read_body_capped, BODY_LIMIT_SMALL};
+use crate::netguard::build_guarded_client;
 use base64::Engine;
 use ring::rand::SecureRandom;
 use ring::signature::{UnparsedPublicKey, ED25519};
@@ -34,6 +35,8 @@ pub(crate) enum KeyLookup {
     NotSignedOverHttp,
     /// No clear answer (network error, 429, 5xx): the judge may well sign.
     Unavailable,
+    /// A fetched key does not match this origin's persistent trust pin.
+    Untrusted,
 }
 
 /// What the signature says about a judge answer.
@@ -46,6 +49,8 @@ pub(crate) enum SignatureCheck {
     NotSigned,
     /// The judge may sign, but its key could not be fetched.
     Unchecked,
+    /// The configured Judge's signing key is no longer trusted.
+    KeyUntrusted,
 }
 
 /// The `/key` answer: `{"alg": "ed25519", "key_id": .., "public_key": base64}`.
@@ -119,33 +124,56 @@ pub(crate) fn new_nonce() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A judge URL with our direct IP (when known) and the nonce in the query.
-pub(crate) fn judge_query(url: &str, direct_ip: Option<&str>, challenge: &str) -> String {
+/// Replace the checker's reserved fields; unsigned requests carry neither.
+pub(crate) fn judge_query(url: &str, direct_ip: Option<&str>, challenge: Option<&str>) -> String {
     let Ok(mut parsed) = reqwest::Url::parse(url) else {
         return url.to_string();
     };
-    let retained: Vec<(String, String)> = parsed
+    let direct_ip = direct_ip.filter(|ip| !ip.is_empty());
+    let mut reserved = false;
+    let mut retained: Vec<(String, String)> = parsed
         .query_pairs()
-        .filter(|(key, _)| key != "direct_ip" && key != "nonce")
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .filter_map(|(key, value)| {
+            if matches!(key.as_ref(), "direct_ip" | "nonce") {
+                reserved = true;
+                None
+            } else {
+                Some((key.into_owned(), value.into_owned()))
+            }
+        })
         .collect();
-    {
-        let mut query = parsed.query_pairs_mut();
-        query.clear();
-        query.extend_pairs(retained);
-        if let Some(ip) = direct_ip.filter(|ip| !ip.is_empty()) {
-            query.append_pair("direct_ip", ip);
-        }
-        query.append_pair("nonce", challenge);
+    if !reserved && direct_ip.is_none() && challenge.is_none() {
+        return url.to_string();
+    }
+    if let Some(ip) = direct_ip {
+        retained.push(("direct_ip".into(), ip.into()));
+    }
+    if let Some(nonce) = challenge {
+        retained.push(("nonce".into(), nonce.into()));
+    }
+    parsed.set_query(None);
+    if !retained.is_empty() {
+        parsed.query_pairs_mut().extend_pairs(retained);
     }
     parsed.to_string()
 }
 
 /// `/key` next to a `/judge` endpoint (custom paths keep their prefix).
 pub(crate) fn key_url(judge_url: &str) -> Option<String> {
-    let base = judge_url.split(['?', '#']).next()?.trim_end_matches('/');
+    let base = reqwest::Url::parse(judge_url).ok()?;
+    if !matches!(base.scheme(), "http" | "https")
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return None;
+    }
+    let base = base
+        .as_str()
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/');
     let base = base.strip_suffix("/judge").unwrap_or(base);
-    (!base.is_empty()).then(|| format!("{base}/key"))
+    Some(format!("{base}/key"))
 }
 
 /// Fetch the judge's public key directly (never through a checked proxy),
@@ -153,6 +181,22 @@ pub(crate) fn key_url(judge_url: &str) -> Option<String> {
 /// judges without TLS, unless `https_only`; such a key is only as trustworthy
 /// as the direct path.
 pub(crate) async fn fetch_key(judge_url: &str, timeout: Duration, https_only: bool) -> KeyLookup {
+    fetch_key_with(judge_url, https_only, move |url| async move {
+        build_guarded_client(&url, timeout).await
+    })
+    .await
+}
+
+/// Key lookup with a caller-supplied client factory. Production callers must
+/// use `build_guarded_client`; loopback clients are confined to HTTP stub tests.
+pub(crate) async fn fetch_key_with<Fut>(
+    judge_url: &str,
+    https_only: bool,
+    client_for: impl Fn(reqwest::Url) -> Fut,
+) -> KeyLookup
+where
+    Fut: std::future::Future<Output = Result<reqwest::Client, String>>,
+{
     let Some(url) = key_url(judge_url) else {
         return KeyLookup::NotSigned;
     };
@@ -163,15 +207,16 @@ pub(crate) async fn fetch_key(judge_url: &str, timeout: Duration, https_only: bo
     if !https_only || url.starts_with("https://") {
         tries.push(url);
     }
-    // Redirects are not followed: the key must come from the address asked,
-    // and TLS only vouches for it when that address is https.
-    let Ok(client) = build_client_no_redirects(timeout) else {
-        return KeyLookup::Unavailable;
-    };
     let mut found = KeyLookup::Unavailable;
     for u in tries {
         let over_tls = u.starts_with("https://");
-        let Ok(r) = client.get(&u).send().await else {
+        let Ok(url) = reqwest::Url::parse(&u) else {
+            continue;
+        };
+        let Ok(client) = client_for(url.clone()).await else {
+            continue;
+        };
+        let Ok(r) = client.get(url).send().await else {
             continue;
         };
         let status = r.status();
@@ -203,7 +248,7 @@ pub(crate) fn key_over_http(lookup: &KeyLookup) -> bool {
     match lookup {
         KeyLookup::Key(key) => !key.over_tls,
         KeyLookup::NotSignedOverHttp => true,
-        KeyLookup::NotSigned | KeyLookup::Unavailable => false,
+        KeyLookup::NotSigned | KeyLookup::Unavailable | KeyLookup::Untrusted => false,
     }
 }
 
@@ -222,11 +267,13 @@ pub(crate) async fn check_signature<'a>(
     let holds = |key: &JudgeKey| verify(key, challenge, direct_ip, body, signature);
     match first {
         KeyLookup::NotSigned | KeyLookup::NotSignedOverHttp => return SignatureCheck::NotSigned,
+        KeyLookup::Untrusted => return SignatureCheck::KeyUntrusted,
         KeyLookup::Key(key) if holds(key) => return SignatureCheck::Valid,
         _ => {}
     }
     match (first, refetch.await) {
         (_, KeyLookup::Key(key)) if holds(key) => SignatureCheck::Valid,
+        (_, KeyLookup::Untrusted) => SignatureCheck::KeyUntrusted,
         // This judge had a key, and the answer does not match it.
         (_, KeyLookup::Key(_)) | (KeyLookup::Key(_), _) => SignatureCheck::Invalid,
         (_, KeyLookup::NotSigned | KeyLookup::NotSignedOverHttp) => SignatureCheck::NotSigned,
@@ -245,6 +292,7 @@ pub(crate) fn judge_tamper(
     let verdict = match check {
         SignatureCheck::Valid => "ok",
         SignatureCheck::Invalid => "modified",
+        SignatureCheck::KeyUntrusted => "unverified",
         // The direct answer had a hash and this one has none: something else
         // answered in the judge's place.
         SignatureCheck::NotSigned if base_sha.is_some() && proxy_sha.is_none() => "modified",

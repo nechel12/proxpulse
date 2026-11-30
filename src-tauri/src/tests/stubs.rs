@@ -119,6 +119,63 @@ fn plain_config(test_url: String) -> CheckConfig {
 }
 
 #[tokio::test]
+async fn http_fast_judge_reports_reachability_without_confirming_the_target() {
+    let (addr, task) = stub(&[b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"]).await;
+    let result = run_checks(
+        vec![addr.to_string()],
+        CheckConfig {
+            judge_mode: true,
+            ..plain_config("http://judge.invalid/generate_204".into())
+        },
+        Vec::new(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert_eq!(result[0].target_response_valid, Some(true));
+    assert_eq!(result[0].target_confirmed, None);
+    assert_eq!(result[0].judge_status, JudgeStatus::Unverified);
+    assert!(!result[0].target_usable());
+}
+
+#[tokio::test]
+async fn every_sample_of_a_known_target_must_pass_body_validation() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for body in ["198.51.100.10", "try again later"] {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert_ne!(stream.read(&mut request).await.unwrap(), 0);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let config = CheckConfig {
+        precheck: false,
+        ..plain_config("http://api.ipify.org/".into())
+    };
+    let result = run_checks(
+        vec![addr.to_string()],
+        config,
+        Vec::new(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert!(result[0].target_usable());
+    assert_eq!(result[0].success_rate, 0.5);
+}
+
+#[tokio::test]
 async fn a_working_http_proxy_is_alive() {
     let (addr, task) = stub(OK_PAGE).await;
     let out = run_checks(
@@ -133,7 +190,7 @@ async fn a_working_http_proxy_is_alive() {
     task.abort();
     assert_eq!(out.len(), 1);
     let r = &out[0];
-    assert!(r.alive, "{:?}", r.error);
+    assert!(r.target_usable(), "{:?}", r.error);
     assert_eq!(r.proto, "HTTP");
     assert_eq!(r.url, format!("http://{addr}"));
     assert_eq!(r.attempts, 2);
@@ -159,7 +216,7 @@ async fn http_and_socks5_mode_finds_the_protocol_that_works() {
     .await
     .unwrap();
     task.abort();
-    assert!(out[0].alive, "{:?}", out[0].error);
+    assert!(out[0].target_usable(), "{:?}", out[0].error);
     assert_eq!(out[0].proto, "HTTP");
 }
 
@@ -178,7 +235,7 @@ async fn a_proxy_that_answers_with_an_error_page_is_dead() {
     .await
     .unwrap();
     task.abort();
-    assert!(!out[0].alive);
+    assert!(!out[0].target_usable());
     assert_eq!(out[0].error.as_deref(), Some("http 502"));
 }
 
@@ -217,7 +274,7 @@ async fn stop_ends_a_run_at_once() {
         started.elapsed()
     );
     // Proxies stopped mid-check report nothing rather than a false "dead".
-    assert!(out.iter().all(|r| !r.alive));
+    assert!(out.iter().all(|r| !r.target_usable()));
 }
 
 #[tokio::test]
@@ -250,7 +307,7 @@ async fn a_cached_country_saves_the_geo_request() {
     .unwrap();
     task.abort();
     let r = &out[0];
-    assert!(r.alive, "{:?}", r.error);
+    assert!(r.target_usable(), "{:?}", r.error);
     assert_eq!(r.country_code.as_deref(), Some("TL"));
     assert!(r.skipped.is_empty(), "{:?}", r.skipped);
     // The two measured requests and no geo lookup through the proxy.
@@ -269,12 +326,13 @@ async fn progress_counts_every_proxy_up_to_the_total() {
     let seen = std::sync::Mutex::new(Vec::new());
     let progress = |done: usize, total: usize| seen.lock().unwrap().push((done, total));
     let out = run_checks_reporting(
-        list,
+        list.into_iter().map(Into::into).collect(),
         plain_config(TARGET_HTTP.to_string()),
         Vec::new(),
         Arc::new(AtomicBool::new(false)),
         None,
         Some(&progress),
+        std::sync::Arc::new(crate::judge_trust::JudgeTrustState::default()),
     )
     .await
     .unwrap();

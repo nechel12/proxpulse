@@ -2,9 +2,10 @@
 //! body, and whether an answer that came through a proxy can be believed.
 
 use crate::baseline::Baseline;
-use crate::commands::check::{answered_in_clear, is_tls_target};
-use crate::http::{build_client, looks_like_ip, read_body_capped, BODY_LIMIT_PAGE};
-use crate::{judge_sig, ProxyResult};
+use crate::commands::check::{is_tls_target, Expect};
+use crate::http::{looks_like_ip, read_body_capped, BODY_LIMIT_PAGE};
+use crate::netguard::build_guarded_client;
+use crate::{judge_sig, JudgeStatus, ProxyResult};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -88,8 +89,9 @@ pub(crate) fn judge_direct_url(test_url: &str) -> Option<String> {
 }
 
 pub(crate) async fn fetch_direct_judge_sha(judge_url: &str, timeout: Duration) -> Option<String> {
-    let client = build_client(None, timeout, true).ok()?;
-    let r = client.get(judge_url).send().await.ok()?;
+    let url = reqwest::Url::parse(judge_url).ok()?;
+    let client = build_guarded_client(&url, timeout).await.ok()?;
+    let r = client.get(url).send().await.ok()?;
     if !r.status().is_success() {
         return None;
     }
@@ -120,7 +122,7 @@ pub(crate) fn judge_baseline_url(
     if let Some(http) = judge_http {
         return judge_direct_url(http);
     }
-    if is_tls_target(test_url) || test_url.trim_end_matches('/').ends_with("/generate_204") {
+    if is_tls_target(test_url) || Expect::for_url(test_url, true) != Expect::Judge {
         return None;
     }
     judge_direct_url(test_url)
@@ -169,9 +171,12 @@ pub(crate) async fn check_answer_signature(
 ) -> judge_sig::SignatureCheck {
     let https_only = matches!(&baseline.judge_key, judge_sig::KeyLookup::Key(key) if key.over_tls);
     let refetch = baseline.judge_key_retry.get_or_init(|| async {
-        match &baseline.judge_key_source {
-            Some((url, timeout)) => judge_sig::fetch_key(url, *timeout, https_only).await,
-            None => judge_sig::KeyLookup::NotSigned,
+        match (&baseline.judge_key_trust, &baseline.judge_key_source) {
+            (Some(trust), Some((url, timeout))) => {
+                crate::judge_trust::fetch_trusted_key(trust, url, *timeout, https_only).await
+            }
+            (None, Some((url, timeout))) => judge_sig::fetch_key(url, *timeout, https_only).await,
+            (_, None) => judge_sig::KeyLookup::NotSigned,
         }
     });
     judge_sig::check_signature(
@@ -185,10 +190,9 @@ pub(crate) async fn check_answer_signature(
     .await
 }
 
-/// With both schemes on, the HTTPS answer gives liveness and geo; this
-/// plain-HTTP request through the same proxy gives anonymity and integrity.
-/// A proxy limited to port 443, or a judge without plain HTTP, leaves them
-/// empty.
+/// With both schemes on, the HTTPS answer independently confirms the target;
+/// this plain-HTTP request adds anonymity and integrity evidence. Its transient
+/// failure does not undo HTTPS, but an authentication failure dominates.
 pub(crate) async fn judge_over_http(
     client: &reqwest::Client,
     http_url: &str,
@@ -197,23 +201,64 @@ pub(crate) async fn judge_over_http(
     baseline: &Baseline,
     res: &mut ProxyResult,
 ) {
-    let url = judge_sig::judge_query(http_url, Some(direct_ip), nonce);
-    let Ok(r) = client.get(&url).send().await else {
-        return;
+    let url = judge_sig::judge_query(http_url, Some(direct_ip), Some(nonce));
+    let r = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => {
+            res.judge_status = JudgeStatus::Unavailable;
+            return;
+        }
     };
-    if !r.status().is_success() || !answered_in_clear(&url, r.url().as_str()) {
+    res.transport_reachable = Some(true);
+    let status = r.status().as_u16();
+    if !r.status().is_success() || is_tls_target(r.url().as_str()) {
+        if matches!(status, 429 | 503 | 504) {
+            let body = read_body_capped(r, crate::http::BODY_LIMIT_SMALL)
+                .await
+                .unwrap_or_default();
+            res.judge_status = if crate::commands::check::judge_busy(status, &body) {
+                JudgeStatus::Busy
+            } else {
+                JudgeStatus::Unavailable
+            };
+        } else {
+            res.judge_status = JudgeStatus::Unavailable;
+        }
         return;
     }
     let sig = signature_header(&r);
-    let Ok(body) = read_body_capped(r, BODY_LIMIT_PAGE).await else {
-        return;
+    let body = match read_body_capped(r, BODY_LIMIT_PAGE).await {
+        Ok(body) => body,
+        Err(e) => {
+            res.judge_status = if e == "timeout" {
+                JudgeStatus::Unavailable
+            } else {
+                res.target_response_valid = Some(false);
+                res.target_confirmed = Some(false);
+                JudgeStatus::Invalid
+            };
+            return;
+        }
     };
     let Some(jb) = parse_judge_body(&body) else {
+        res.judge_status = JudgeStatus::Invalid;
+        res.target_response_valid = Some(false);
+        res.target_confirmed = Some(false);
         return;
     };
     res.anonymity = Some(jb.anonymity);
     let check =
         check_answer_signature(baseline, nonce, direct_ip, body.as_bytes(), sig.as_deref()).await;
+    res.judge_status = match check {
+        judge_sig::SignatureCheck::Valid => JudgeStatus::Verified,
+        judge_sig::SignatureCheck::Invalid => JudgeStatus::Invalid,
+        judge_sig::SignatureCheck::NotSigned
+        | judge_sig::SignatureCheck::Unchecked
+        | judge_sig::SignatureCheck::KeyUntrusted => JudgeStatus::Unverified,
+    };
+    if check == judge_sig::SignatureCheck::Invalid {
+        res.target_confirmed = Some(false);
+    }
     apply_judge_integrity(res, baseline, check, Some(&jb.content_sha256));
 }
 

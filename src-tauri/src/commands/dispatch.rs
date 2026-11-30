@@ -29,6 +29,8 @@ pub(crate) struct DispatchItem {
     pub(crate) latency: Option<u64>,
     #[serde(default)]
     pub(crate) country: Option<String>,
+    #[serde(rename = "publicOnly", default)]
+    pub(crate) public_only: bool,
 }
 
 /// Dispatcher options that can change while it runs.
@@ -92,6 +94,8 @@ pub(crate) struct DispatchPoolItem {
     pub(crate) url: String,
     pub(crate) latency: Option<u64>,
     pub(crate) country: Option<String>,
+    #[serde(rename = "publicOnly")]
+    pub(crate) public_only: bool,
 }
 
 pub(crate) async fn pool_items(inner: &Arc<DispatchInner>) -> Vec<DispatchPoolItem> {
@@ -105,6 +109,7 @@ pub(crate) async fn pool_items(inner: &Arc<DispatchInner>) -> Vec<DispatchPoolIt
             url: u.url.clone(),
             latency: u.latency,
             country: u.country.clone(),
+            public_only: u.public_only,
         })
         .collect()
 }
@@ -1055,7 +1060,7 @@ pub(crate) async fn store_pool(
     let mut pool: Vec<Upstream> = Vec::new();
     let mut seen = HashSet::new();
     for it in items {
-        let Some((key, up)) =
+        let Some((key, mut up)) =
             upstream_from_item(&it.raw, it.url.as_deref(), it.latency, it.country.clone())
         else {
             continue;
@@ -1063,6 +1068,7 @@ pub(crate) async fn store_pool(
         if !seen.insert(key) {
             continue;
         }
+        up.public_only = it.public_only;
         pool.push(up);
         if pool.len() >= 20_000 {
             break;
@@ -1084,7 +1090,20 @@ pub(crate) async fn store_pool(
             .await
             .retain(|url, _| urls.contains(url.as_str()));
     }
-    *inner.pool.lock().await = pool;
+    {
+        let mut current = inner.pool.lock().await;
+        // A stale UI snapshot or a manual check of an already saved entry
+        // must not erase the policy attached to its subscription URL.
+        let restricted: HashSet<&str> = current
+            .iter()
+            .filter(|up| up.public_only)
+            .map(|up| up.url.as_str())
+            .collect();
+        for up in &mut pool {
+            up.public_only |= restricted.contains(up.url.as_str());
+        }
+        *current = pool;
+    }
     if stop_empty {
         // A listener with zero upstreams only replies 502. Clearing the pool
         // is an explicit user action, so stop the dispatcher with it.
@@ -1220,18 +1239,26 @@ pub(crate) fn report_save_error(app: &tauri::AppHandle, file: &str, error: &str)
 
 /// Persist the current pool so it survives restarts; scheduled checks would
 /// otherwise start from an empty pool after every launch.
-pub(crate) async fn save_pool(app: &tauri::AppHandle, inner: &Arc<DispatchInner>) {
-    let Some(path) = pool_path(app, &inner.id) else {
-        return;
-    };
+pub(crate) async fn save_pool(
+    app: &tauri::AppHandle,
+    inner: &Arc<DispatchInner>,
+) -> Result<(), String> {
+    let path = pool_path(app, &inner.id).ok_or_else(|| "pool directory unavailable".to_string())?;
     let _guard = inner.save_lock.lock().await;
     // A pool deleted while its scheduled check ran must not get its file
     // (with credentials) back.
     if app.state::<DispatchState>().pool(Some(&inner.id)).is_err() {
-        return;
+        return Err("pool no longer exists".into());
     }
     let items = pool_items(inner).await;
-    save_reported(app, "pool", move || write_pool_file(&path, &items)).await;
+    let saved = tauri::async_runtime::spawn_blocking(move || write_pool_file(&path, &items))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    if let Err(e) = &saved {
+        report_save_error(app, "pool", e);
+    }
+    saved
 }
 
 pub(crate) async fn load_pool(app: &tauri::AppHandle, inner: &Arc<DispatchInner>) {
@@ -1255,7 +1282,7 @@ pub(crate) async fn set_dispatch_pool(
 ) -> Result<usize, String> {
     let inner = state.pool(pool.as_deref())?;
     let n = store_pool(&inner, items, true).await;
-    save_pool(&app, &inner).await;
+    save_pool(&app, &inner).await?;
     if n == 0 {
         // Clear pool: its backup holds the same logins and passwords.
         if let Some(path) = pool_path(&app, &inner.id) {

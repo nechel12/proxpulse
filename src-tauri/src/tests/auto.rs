@@ -6,7 +6,10 @@ use std::collections::{HashMap, HashSet};
 
 fn alive_result(url: &str, latency: u64, country: &str) -> ProxyResult {
     let mut r = dead_result(url.into(), "HTTP".into(), 1, String::new());
-    r.alive = true;
+    r.transport_reachable = Some(true);
+    r.target_response_valid = Some(true);
+    r.target_confirmed = Some(true);
+    r.judge_status = crate::JudgeStatus::NotConfigured;
     r.url = url.into();
     r.latency_ms = Some(latency);
     r.country = Some(country.into());
@@ -15,7 +18,10 @@ fn alive_result(url: &str, latency: u64, country: &str) -> ProxyResult {
 }
 
 fn dead(url: &str) -> ProxyResult {
-    dead_result(url.into(), "HTTP".into(), 1, "timeout".into())
+    let mut r = dead_result(url.into(), "HTTP".into(), 1, "connection refused".into());
+    r.transport_reachable = Some(false);
+    r.judge_status = crate::JudgeStatus::NotConfigured;
+    r
 }
 
 fn urls(m: &AutoMerge) -> Vec<&str> {
@@ -151,6 +157,36 @@ fn auto_pool_drops_only_after_consecutive_failures() {
 }
 
 #[test]
+fn auto_pool_preserves_unknown_and_removes_invalid_immediately() {
+    let current = HashMap::from([
+        (
+            "http://busy:80".to_string(),
+            ("raw-busy".to_string(), Some(100), Some("DE".to_string())),
+        ),
+        (
+            "http://invalid:80".to_string(),
+            ("raw-invalid".to_string(), Some(50), Some("US".to_string())),
+        ),
+    ]);
+    let mut busy = dead_result(
+        "http://busy:80".into(),
+        "HTTP".into(),
+        1,
+        "judge busy (http 503)".into(),
+    );
+    busy.transport_reachable = Some(true);
+    busy.judge_status = crate::JudgeStatus::Busy;
+    let mut invalid = alive_result("http://invalid:80", 20, "US");
+    invalid.target_confirmed = Some(false);
+    invalid.judge_status = crate::JudgeStatus::Invalid;
+    let previous = HashMap::from([("http://busy:80".to_string(), 1)]);
+    let merged = merge_auto_items(&[busy, invalid], &current, 0, &previous);
+    assert_eq!(urls(&merged), vec!["http://busy:80"]);
+    assert_eq!(merged.items[0].latency, Some(100));
+    assert_eq!(merged.fails.get("http://busy:80"), Some(&1));
+}
+
+#[test]
 fn offline_or_busy_cycle_is_retried_soon() {
     assert_eq!(next_run(false, 30, AutoOutcome::Offline, 1000, 1), 0);
     assert_eq!(
@@ -213,18 +249,21 @@ fn pool_countries_become_geo_cache_without_credentials() {
             url: "http://u:p@1.2.3.4:8080".into(),
             latency: Some(10),
             country: Some("DE".into()),
+            public_only: false,
         },
         DispatchPoolItem {
             raw: "5.6.7.8:1080".into(),
             url: "socks5://5.6.7.8:1080".into(),
             latency: None,
             country: Some("Testland".into()),
+            public_only: false,
         },
         DispatchPoolItem {
             raw: "9.9.9.9:80".into(),
             url: "http://9.9.9.9:80".into(),
             latency: None,
             country: None,
+            public_only: false,
         },
     ];
     let cache = pool_geo_cache(&pool);

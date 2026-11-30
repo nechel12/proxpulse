@@ -92,6 +92,7 @@ async fn another_pools_listener_is_not_an_upstream() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     }];
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
@@ -113,6 +114,7 @@ async fn another_pools_listener_is_not_an_upstream() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     };
     let cache = Mutex::new(HashMap::new());
     assert!(is_self_upstream_async(&looping, bound.wrapping_add(1), &cache).await);

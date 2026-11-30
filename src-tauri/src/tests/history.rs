@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 fn alive(url: &str, ms: u64) -> crate::ProxyResult {
     let mut r = dead_result(url.into(), "HTTP".into(), 1, String::new());
-    r.alive = true;
+    r.transport_reachable = Some(true);
+    r.target_response_valid = Some(true);
+    r.target_confirmed = Some(true);
+    r.judge_status = crate::JudgeStatus::NotConfigured;
     r.error = None;
     r.latency_ms = Some(ms);
     r
@@ -39,12 +42,15 @@ fn history_counts_checks_and_smooths_ping() {
     let mut map = HashMap::new();
     record(&mut map, &[alive("http://u:p@1.2.3.4:80", 100)], 10);
     record(&mut map, &[alive("http://1.2.3.4:80", 200)], 20);
-    let dead = dead_result(
+    let mut dead = dead_result(
         "http://1.2.3.4:80".into(),
         "HTTP".into(),
         1,
-        "timeout".into(),
+        "http 502".into(),
     );
+    dead.transport_reachable = Some(true);
+    dead.target_response_valid = Some(false);
+    dead.target_confirmed = Some(false);
     record(&mut map, &[dead], 30);
     let cancelled = dead_result(
         "http://1.2.3.4:80".into(),
@@ -61,8 +67,32 @@ fn history_counts_checks_and_smooths_ping() {
     let e = &map["http://1.2.3.4:80"];
     assert_eq!(map.len(), 1);
     assert_eq!((e.checks, e.alive), (3, 2));
+    assert_eq!((e.target_checks, e.target_alive), (3, 2));
+    assert_eq!((e.transport_checks, e.transport_alive), (3, 3));
     assert_eq!((e.last_alive, e.last_check), (20, 30));
     assert_eq!(e.avg_ms, Some(125));
+}
+
+#[test]
+fn unknown_and_legacy_results_do_not_create_uptime_evidence() {
+    let mut map = HashMap::new();
+    let timeout = dead_result(
+        "http://1.2.3.4:80".into(),
+        "HTTP".into(),
+        1,
+        "timeout".into(),
+    );
+    record(&mut map, &[timeout], 10);
+    let mut legacy = alive("http://1.2.3.4:80", 20);
+    legacy.legacy_alive = Some(true);
+    record(&mut map, &[legacy], 20);
+    let e = &map["http://1.2.3.4:80"];
+    assert_eq!(e.checks, 2);
+    assert_eq!((e.target_checks, e.transport_checks), (0, 0));
+    assert_eq!((e.alive, e.legacy_checks), (0, 1));
+    let summary = serde_json::to_value(HistSummary::from(e)).unwrap();
+    assert_eq!(summary["targetUptime"], serde_json::Value::Null);
+    assert_eq!(summary["transportUptime"], serde_json::Value::Null);
 }
 
 #[test]

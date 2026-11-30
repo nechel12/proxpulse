@@ -23,6 +23,7 @@ fn mk_upstream(host: &str, port: u16) -> Upstream {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     }
 }
 
@@ -195,6 +196,7 @@ async fn a_silent_or_closing_upstream_hands_over_to_the_next() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     };
     let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let proxy_port = proxy.local_addr().unwrap().port();
@@ -253,12 +255,14 @@ async fn store_pool_keeps_normalized_url_and_country() {
             url: Some("socks5://u:p@1.2.3.4:8080".into()),
             latency: Some(42),
             country: Some("DE".into()),
+            public_only: false,
         },
         DispatchItem {
             raw: "1.2.3.4:8080".into(),
             url: Some("socks5://u:p@1.2.3.4:8080".into()),
             latency: Some(10),
             country: Some("NL".into()),
+            public_only: false,
         },
     ];
     assert_eq!(store_pool(&st.inner, items, true).await, 1);
@@ -276,7 +280,19 @@ fn pool_item(url: &str) -> DispatchItem {
         url: Some(url.into()),
         latency: Some(10),
         country: None,
+        public_only: false,
     }
+}
+
+#[tokio::test]
+async fn subscription_pool_policy_survives_an_older_ui_snapshot() {
+    let inner = DispatchState::default().inner;
+    let url = "https://proxy.example:8080";
+    let mut subscription = pool_item(url);
+    subscription.public_only = true;
+    store_pool(&inner, vec![subscription], false).await;
+    store_pool(&inner, vec![pool_item(url)], false).await;
+    assert!(pool_items(&inner).await[0].public_only);
 }
 
 #[tokio::test]
@@ -329,10 +345,12 @@ fn pool_file_round_trip() {
         url: "http://u:p@1.2.3.4:8080".into(),
         latency: Some(42),
         country: Some("DE".into()),
+        public_only: true,
     }];
     write_pool_file(&path, &items).unwrap();
     let back = read_pool_file(&path);
     assert_eq!(back.len(), 1);
+    assert!(back[0].public_only);
     assert_eq!(back[0].raw, "u:p@1.2.3.4:8080");
     assert_eq!(back[0].url.as_deref(), Some("http://u:p@1.2.3.4:8080"));
     assert_eq!(back[0].latency, Some(42));
@@ -394,6 +412,7 @@ async fn socks5_dispatcher_tunnels_via_http_proxy() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     }];
     let inner = st.inner.clone();
     let h = tokio::spawn(async move {
@@ -482,6 +501,7 @@ async fn http_forward_uses_absolute_form_and_proxy_auth() {
         pass: Some("p".to_string()),
         latency: None,
         country: None,
+        public_only: false,
     }];
     let inner = st.inner.clone();
     let h = tokio::spawn(async move {

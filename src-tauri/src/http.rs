@@ -179,9 +179,9 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_VERSION")
 );
 
-/// A direct client that does not follow redirects, for answers that must come
-/// from the address asked: a redirect could hand the judge's key lookup to
-/// another host, and make a key from it look delivered over TLS.
+/// Direct client for loopback HTTP stubs. Production user-supplied URLs use
+/// `netguard::build_guarded_client` instead.
+#[cfg(test)]
 pub(crate) fn build_client_no_redirects(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -193,15 +193,30 @@ pub(crate) fn build_client_no_redirects(timeout: Duration) -> Result<reqwest::Cl
         .map_err(|e| short_error(&e.to_string()))
 }
 
+#[cfg(test)]
 pub(crate) fn build_client(
     proxy_url: Option<&str>,
     timeout: Duration,
     no_proxy: bool,
 ) -> Result<reqwest::Client, String> {
+    build_check_client(proxy_url, timeout, no_proxy, false, None)
+}
+
+fn same_judge_origin(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    matches!(to.scheme(), "http" | "https") && from.origin() == to.origin()
+}
+
+pub(crate) fn build_check_client(
+    proxy_url: Option<&str>,
+    timeout: Duration,
+    no_proxy: bool,
+    judge: bool,
+    proxy_addresses: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<reqwest::Client, String> {
     // Only direct clients are cached: a client through a checked proxy is
     // used for that proxy alone, and caching it only kept its password in
     // memory.
-    let cacheable = proxy_url.is_none();
+    let cacheable = proxy_url.is_none() && !judge && proxy_addresses.is_none();
     let key = (String::new(), timeout.as_millis() as u64, no_proxy);
     if cacheable {
         let cache = client_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -217,6 +232,27 @@ pub(crate) fn build_client(
         .user_agent(USER_AGENT);
     if no_proxy {
         b = b.no_proxy();
+    }
+    if judge {
+        b = b.redirect(reqwest::redirect::Policy::custom(|hop| {
+            if hop.previous().len() >= 10 {
+                return hop.error("too many Judge redirects");
+            }
+            if hop
+                .previous()
+                .first()
+                .is_some_and(|start| same_judge_origin(start, hop.url()))
+            {
+                hop.follow()
+            } else {
+                // TLS only authenticates the configured Judge, not another
+                // server selected by a redirect from the checked proxy.
+                hop.stop()
+            }
+        }));
+    }
+    if let Some((host, addresses)) = proxy_addresses {
+        b = b.resolve_to_addrs(host, addresses);
     }
     if let Some(u) = proxy_url {
         // reqwest's own message would repeat the URL, password included.
@@ -244,6 +280,24 @@ pub(crate) fn build_client(
     cache.order.push_back(key.clone());
     cache.map.insert(key, client.clone());
     Ok(client)
+}
+
+#[cfg(test)]
+#[test]
+fn judge_redirects_require_the_same_scheme_host_and_port() {
+    let url = |s: &str| reqwest::Url::parse(s).unwrap();
+    let origin = url("https://judge.example:443/judge");
+    assert!(same_judge_origin(
+        &origin,
+        &url("https://judge.example/check")
+    ));
+    for different in [
+        "http://judge.example/judge",
+        "https://judge.example:8443/judge",
+        "https://other.example/judge",
+    ] {
+        assert!(!same_judge_origin(&origin, &url(different)));
+    }
 }
 
 pub(crate) const BODY_LIMIT_SMALL: usize = 256 * 1024;

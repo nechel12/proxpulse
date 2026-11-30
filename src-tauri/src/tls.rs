@@ -111,10 +111,12 @@ pub(crate) async fn tls_via_proxy(
     proxy_url: &str,
     timeout: Duration,
     base_fp: Option<&str>,
+    public_only: bool,
 ) -> (Option<String>, Option<String>) {
-    let Some(up) = Upstream::from_url(proxy_url, proxy_url) else {
+    let Some(mut up) = Upstream::from_url(proxy_url, proxy_url) else {
         return (None, None);
     };
+    up.public_only = public_only;
     let stream = match connect_via(&up, "example.com", 443, timeout).await {
         Ok(s) => s,
         Err(_) => return (None, None),

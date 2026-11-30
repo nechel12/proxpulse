@@ -456,6 +456,7 @@ mod tests {
             url: Some(url.to_string()),
             latency,
             country: None,
+            public_only: false,
         }
     }
 
@@ -577,12 +578,14 @@ mod tests {
                 url: Some("http://u:p@host:8080".to_string()),
                 latency: Some(10),
                 country: None,
+                public_only: false,
             },
             DispatchItem {
                 raw: "socks5://host:1080".to_string(),
                 url: None,
                 latency: None,
                 country: None,
+                public_only: false,
             },
         ];
         assert_eq!(
@@ -633,6 +636,7 @@ mod tests {
             url: Some("http://u:p@host:8080".to_string()),
             latency: Some(1),
             country: None,
+            public_only: false,
         }];
         let client = guarded_client_builder(Duration::from_secs(15))
             .build()
@@ -675,6 +679,7 @@ mod tests {
             url: None,
             latency: None,
             country: None,
+            public_only: false,
         }];
         let client = guarded_client_builder(Duration::from_secs(5))
             .build()
@@ -715,6 +720,7 @@ mod tests {
             url: None,
             latency: None,
             country: None,
+            public_only: false,
         }];
         let err = send_webhook_one("http://127.0.0.1:9/hook", &opts("txt"), &items, None)
             .await

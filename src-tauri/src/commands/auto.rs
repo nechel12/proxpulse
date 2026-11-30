@@ -1,5 +1,5 @@
 use crate::commands::check::{
-    direct_reachable, run_checks_reporting, BusyGuard, CheckConfig, CheckState,
+    direct_reachable, run_checks_reporting, BusyGuard, CheckConfig, CheckInput, CheckState,
 };
 use crate::commands::dispatch::{
     backup_pool, pool_items, save_pool, save_reported, store_pool, write_private_file,
@@ -354,7 +354,7 @@ pub(crate) fn pool_geo_cache(pool: &[DispatchPoolItem]) -> Vec<GeoCacheEntry> {
         .collect()
 }
 
-/// Alive proxies from subscriptions join the pool after the regular merge.
+/// Confirmed-target proxies from subscriptions join the pool after the merge.
 pub(crate) fn add_new_items(
     merged: &mut AutoMerge,
     results: &[ProxyResult],
@@ -365,7 +365,7 @@ pub(crate) fn add_new_items(
     let mut sum = merged.avg.unwrap_or(0) * merged.alive as u64;
     let mut n = merged.alive as u64;
     for r in results {
-        if !r.alive || !fresh.contains(&r.proxy) || !have.insert(r.url.clone()) {
+        if !r.target_usable() || !fresh.contains(&r.proxy) || !have.insert(r.url.clone()) {
             continue;
         }
         if max_ping_ms > 0 && r.latency_ms.is_some_and(|ms| ms > max_ping_ms) {
@@ -381,19 +381,21 @@ pub(crate) fn add_new_items(
             url: Some(r.url.clone()),
             latency: r.latency_ms,
             country: r.country_code.clone().or_else(|| r.country.clone()),
+            public_only: true,
         });
     }
     merged.avg = sum.checked_div(n);
 }
 
-/// Alive, but slower than the pool's max ping (`0` means no limit).
+/// Confirmed, but slower than the pool's max ping (`0` means no limit).
 fn is_slow(r: &ProxyResult, max_ping_ms: u64) -> bool {
-    r.alive && max_ping_ms > 0 && r.latency_ms.is_some_and(|ms| ms > max_ping_ms)
+    r.target_usable() && max_ping_ms > 0 && r.latency_ms.is_some_and(|ms| ms > max_ping_ms)
 }
 
 /// Merge check results into the pool as it is *now*: entries deleted while
 /// the check ran are not resurrected, and entries without a result (added
-/// during the run) are kept unchanged.
+/// during the run) are kept unchanged. Unknown evidence neither increments nor
+/// resets a failure streak; an authentication failure disables the entry now.
 pub(crate) fn merge_auto_items(
     results: &[ProxyResult],
     current: &HashMap<String, PoolEntry>,
@@ -407,31 +409,48 @@ pub(crate) fn merge_auto_items(
     let mut avg_sum = 0u64;
     let mut avg_n = 0u64;
     for r in results {
-        let Some((raw, _, old_country)) = current.get(&r.url) else {
+        let Some((raw, old_latency, old_country)) = current.get(&r.url) else {
             continue;
         };
         seen.insert(r.url.as_str());
+        if r.judge_status == crate::JudgeStatus::Invalid {
+            continue;
+        }
         let slow = is_slow(r, max_ping_ms);
-        if !r.alive || slow {
-            // One miss may be a hiccup on our side (a congested uplink makes
-            // every proxy slow); drop only after several consecutive misses.
+        if !r.target_usable() && !r.confirmed_failure() {
+            if let Some(n) = prev_fails.get(&r.url) {
+                fails.insert(r.url.clone(), *n);
+            }
+            items.push(DispatchItem {
+                raw: raw.clone(),
+                url: Some(r.url.clone()),
+                latency: *old_latency,
+                country: old_country.clone(),
+                public_only: false,
+            });
+            continue;
+        }
+        if r.confirmed_failure() || slow {
+            // One definitive miss may be a hiccup; drop only after consecutive
+            // misses. Busy, timeout and unavailable never reach this branch
+            // unless another field proves a failure.
             let n = prev_fails.get(&r.url).copied().unwrap_or(0) + 1;
             if n < AUTO_DROP_AFTER {
                 fails.insert(r.url.clone(), n);
                 items.push(DispatchItem {
                     raw: raw.clone(),
                     url: Some(r.url.clone()),
-                    // A slow proxy keeps its new latency and a dead one has
-                    // none, so both sort down: its old latency kept a dead
-                    // proxy first in the dispatcher's "fastest" order.
+                    // A slow proxy keeps its new latency and a failed one has
+                    // none, so both sort down in the dispatcher's order.
                     latency: if slow { r.latency_ms } else { None },
                     country: old_country.clone(),
+                    public_only: false,
                 });
             }
             continue;
         }
         alive += 1;
-        // The average describes the alive part of the kept pool, so it is
+        // The average describes the confirmed part of the kept pool, so it is
         // accumulated only after the deletion and max-ping filters.
         if let Some(ms) = r.latency_ms {
             avg_sum += ms;
@@ -447,6 +466,7 @@ pub(crate) fn merge_auto_items(
             url: Some(r.url.clone()),
             latency: r.latency_ms,
             country,
+            public_only: false,
         });
     }
     for (url, (raw, latency, country)) in current {
@@ -461,6 +481,7 @@ pub(crate) fn merge_auto_items(
             url: Some(url.clone()),
             latency: *latency,
             country: country.clone(),
+            public_only: false,
         });
     }
     AutoMerge {
@@ -499,11 +520,17 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
             return AutoOutcome::Offline;
         }
     }
-    let mut urls: Vec<String> = pool_now.iter().map(|p| p.url.clone()).collect();
+    let mut urls: Vec<CheckInput> = pool_now
+        .iter()
+        .map(|p| CheckInput {
+            raw: p.url.clone(),
+            public_only: p.public_only,
+        })
+        .collect();
     let mut fresh = HashSet::new();
     if !settings.subscriptions.is_empty() {
         emit_auto_status(app, pool, "fetching", 0, urls.len(), None, None);
-        let mut known: HashSet<String> = urls.iter().cloned().collect();
+        let mut known: HashSet<String> = urls.iter().map(|p| p.raw.clone()).collect();
         let (new, results) = fetch_subscriptions(
             &settings.subscriptions,
             &settings.check.default_proto,
@@ -518,7 +545,10 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
             },
         );
         fresh = new.iter().cloned().collect();
-        urls.extend(new);
+        urls.extend(new.into_iter().map(|raw| CheckInput {
+            raw,
+            public_only: true,
+        }));
     }
     let input_total = urls.len();
     if input_total == 0 {
@@ -555,6 +585,9 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
         check.cancel.clone(),
         None,
         Some(&progress),
+        app.state::<Arc<crate::judge_trust::JudgeTrustState>>()
+            .inner()
+            .clone(),
     )
     .await;
     let canceled = check.cancel.load(Ordering::Relaxed);
@@ -566,16 +599,16 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
         }
         Ok(results) => {
             if canceled {
-                let alive = results.iter().filter(|r| r.alive).count();
+                let alive = results.iter().filter(|r| r.target_usable()).count();
                 emit_auto_status(app, pool, "stopped", alive, results.len(), None, None);
                 return AutoOutcome::Finished;
             }
             let total = results.len();
-            // Zero alive proxies usually means this machine is offline (for
+            // No confirmed target usually means this machine is offline (for
             // example right after waking from sleep), not that the whole pool
             // died. Without direct access to the check server the results say
             // nothing about the proxies, so the pool is left untouched.
-            if !results.iter().any(|r| r.alive)
+            if !results.iter().any(|r| r.target_usable())
                 && !direct_reachable(&test_url, timeout, settings.check.judge_mode).await
             {
                 emit_auto_status(app, pool, "offline", 0, total, None, None);
@@ -587,13 +620,18 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
                     .map(|u| (u.url.clone(), (u.raw.clone(), u.latency, u.country.clone())))
                     .collect()
             };
-            // Entries of the pool that answered (fast or slow) and that missed.
+            // Only definitive misses count; unknown evidence cannot make a
+            // local-trouble cycle look like a pool-wide proxy failure.
             let in_pool = |r: &&ProxyResult| current.contains_key(&r.url);
-            let answered = results.iter().filter(in_pool).filter(|r| r.alive).count();
+            let answered = results
+                .iter()
+                .filter(in_pool)
+                .filter(|r| r.target_usable())
+                .count();
             let missed = results
                 .iter()
                 .filter(in_pool)
-                .filter(|r| !r.alive || is_slow(r, settings.max_ping_ms))
+                .filter(|r| r.confirmed_failure() || is_slow(r, settings.max_ping_ms))
                 .count();
             let suspicious = looks_like_local_trouble(current.len(), missed);
             let streak_before = if suspicious {
@@ -629,7 +667,7 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
                 backup_pool(app, &disp).await;
             }
             store_pool(&disp, merged.items, false).await;
-            save_pool(app, &disp).await;
+            let saved = save_pool(app, &disp).await;
             let pool_id = pool.to_string();
             let pool_list = pool_items(&disp).await;
             let _ = app.emit(
@@ -642,6 +680,10 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
             // The check and pool update are done; only webhook delivery
             // remains, and it must not keep a manual check blocked.
             drop(_busy_guard);
+            if let Err(e) = saved {
+                emit_auto_status(app, pool, "error", merged.alive, total, merged.avg, Some(e));
+                return AutoOutcome::Finished;
+            }
             emit_auto_status(app, pool, "done", merged.alive, total, merged.avg, None);
 
             if settings.send_webhooks && !settings.webhook_urls.is_empty() {
@@ -652,6 +694,7 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
                         url: Some(p.url.clone()),
                         latency: p.latency,
                         country: p.country.clone(),
+                        public_only: p.public_only,
                     })
                     .collect();
                 // Delivery with retries can take a minute: in the background,

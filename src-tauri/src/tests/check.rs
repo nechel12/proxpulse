@@ -52,6 +52,10 @@ fn direct_ip_is_requested_only_where_a_leak_is_visible() {
         &flags(true, false),
         "http://judge.example.com/judge"
     ));
+    assert!(!wants_direct_ip(
+        &flags(true, false),
+        "http://judge.example.com/generate_204?x=1"
+    ));
     assert!(wants_direct_ip(
         &flags(false, true),
         "https://www.google.com/generate_204"
@@ -351,7 +355,7 @@ fn a_forged_judge_answer_leaves_no_exit_ip_or_geo() {
     use crate::judge::forget_judge_answer;
     let mut res =
         crate::commands::check::dead_result("1.2.3.4:8080".into(), "HTTP".into(), 1, String::new());
-    res.alive = true;
+    res.target_confirmed = Some(true);
     res.ip = Some("203.0.113.9".into());
     res.country_code = Some("US".into());
     res.country = Some("United States".into());
@@ -364,7 +368,7 @@ fn a_forged_judge_answer_leaves_no_exit_ip_or_geo() {
     assert!(res.ip.is_none() && res.country_code.is_none() && res.country.is_none());
     assert!(res.city.is_none() && res.asn.is_none() && res.org.is_none());
     assert!(res.ip_type.is_none() && res.anonymity.is_none());
-    assert!(res.alive);
+    assert!(res.target_usable());
 }
 
 #[test]
@@ -444,7 +448,7 @@ fn cached_geo_is_used_without_exit_ip() {
         ip_type: Some("residential/isp".into()),
     };
     let mut res = dead_result("1.2.3.4:8080".into(), "HTTP".into(), 0, String::new());
-    res.alive = true;
+    res.target_confirmed = Some(true);
     assert!(apply_cached_geo(&mut res, &entry));
     assert_eq!(res.ip.as_deref(), Some("5.6.7.8"));
     assert_eq!(res.country.as_deref(), Some("Testland"));
@@ -587,6 +591,56 @@ fn skipped_deep_checks_are_recorded() {
 }
 
 #[test]
+fn legacy_alive_is_preserved_without_becoming_evidence() {
+    let original = dead_result("http://1.2.3.4:80".into(), "HTTP".into(), 1, String::new());
+    let mut json = serde_json::to_value(original).unwrap();
+    let object = json.as_object_mut().unwrap();
+    for key in [
+        "transport_reachable",
+        "target_response_valid",
+        "target_confirmed",
+        "judge_status",
+        "legacy_alive",
+    ] {
+        object.remove(key);
+    }
+    object.insert("alive".into(), serde_json::json!(true));
+    let legacy: ProxyResult = serde_json::from_value(json).unwrap();
+    assert_eq!(legacy.legacy_alive, Some(true));
+    assert_eq!(legacy.transport_reachable, None);
+    assert_eq!(legacy.target_response_valid, None);
+    assert_eq!(legacy.target_confirmed, None);
+    assert!(!legacy.target_usable());
+
+    let exported = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(exported["alive"], false);
+    assert_eq!(exported["legacy_alive"], true);
+    assert_eq!(exported["target_confirmed"], serde_json::Value::Null);
+    let round_trip: ProxyResult = serde_json::from_value(exported).unwrap();
+    assert_eq!(round_trip.legacy_alive, Some(true));
+    assert!(!round_trip.compatibility_alive());
+}
+
+#[test]
+fn invalid_signature_dominates_serialized_compatibility_alive() {
+    let mut result = dead_result("http://1.2.3.4:80".into(), "HTTP".into(), 1, String::new());
+    result.transport_reachable = Some(true);
+    result.target_response_valid = Some(true);
+    result.target_confirmed = Some(true);
+    result.judge_status = JudgeStatus::Invalid;
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["alive"], false);
+    assert_eq!(json["judge_status"], "invalid");
+    let mut json = json;
+    json["alive"] = serde_json::json!(true);
+    json["target_confirmed"] = serde_json::json!(true);
+    let imported: ProxyResult = serde_json::from_value(json).unwrap();
+    assert_eq!(imported.target_confirmed, Some(false));
+    assert!(!imported.target_usable());
+    assert_eq!(imported.target_response_valid, Some(true));
+}
+
+#[test]
 fn check_events_are_tagged() {
     use crate::commands::check::CheckEvent;
     let r = dead_result("1.2.3.4:80".into(), "HTTP".into(), 1, "timeout".into());
@@ -670,7 +724,7 @@ async fn dead_results_keep_the_normalized_url() {
         .unwrap()
         .port();
     let cfg = CheckConfig {
-        test_url: "http://127.0.0.1:9/".to_string(),
+        test_url: "http://example.com/".to_string(),
         with_geo: false,
         with_anonymity: false,
         with_tamper: false,
@@ -688,10 +742,32 @@ async fn dead_results_keep_the_normalized_url() {
     .await
     .unwrap();
     assert_eq!(out.len(), 1);
-    assert!(!out[0].alive);
+    assert!(!out[0].target_usable());
     assert_eq!(out[0].proxy, raw);
     // The history keys alive results by this URL; dead ones must match.
     assert_eq!(out[0].url, format!("http://127.0.0.1:{port}"));
+}
+
+#[tokio::test]
+async fn private_check_targets_are_rejected_before_starting() {
+    let cfg = CheckConfig {
+        test_url: "http://127.0.0.1:9/".to_string(),
+        with_geo: false,
+        with_anonymity: false,
+        with_tamper: false,
+        with_tls: false,
+        ..CheckConfig::default()
+    };
+    let err = crate::commands::check::run_checks(
+        vec!["127.0.0.1:9".to_string()],
+        cfg,
+        Vec::new(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "private address");
 }
 
 #[tokio::test]

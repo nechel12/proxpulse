@@ -4,6 +4,7 @@ mod dispatch;
 mod extract;
 mod history;
 mod judge_sig;
+mod judge_trust;
 mod parser;
 mod pool_api;
 mod pools;

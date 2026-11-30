@@ -23,6 +23,8 @@ pub(crate) struct Upstream {
     pub(crate) pass: Option<String>,
     pub(crate) latency: Option<u64>,
     pub(crate) country: Option<String>,
+    /// Connections to entries from subscriptions may only use public addresses.
+    pub(crate) public_only: bool,
 }
 
 pub(crate) type UpstreamParts = (String, String, u16, Option<String>, Option<String>);
@@ -42,6 +44,7 @@ impl Upstream {
             pass,
             latency: None,
             country: None,
+            public_only: false,
         })
     }
 }
@@ -554,12 +557,7 @@ pub(crate) async fn connect_to_http_proxy(
     up: &Upstream,
     timeout: Duration,
 ) -> std::io::Result<ProxyStream> {
-    let addr = format!("{}:{}", host_for_connect(&up.host), up.port);
-    let stream = match tokio::time::timeout(timeout, TcpStream::connect(addr.as_str())).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(Error::new(ErrorKind::TimedOut, "upstream timeout")),
-    };
+    let stream = connect_upstream(up, timeout).await?;
     stream.set_nodelay(true).ok();
     if up.scheme == "https" {
         Ok(ProxyStream::Tls(Box::new(
@@ -568,6 +566,21 @@ pub(crate) async fn connect_to_http_proxy(
     } else {
         Ok(ProxyStream::Plain(stream))
     }
+}
+
+async fn connect_upstream(up: &Upstream, timeout: Duration) -> std::io::Result<TcpStream> {
+    tokio::time::timeout(timeout, async {
+        if up.public_only {
+            let addrs = crate::netguard::resolve_public_addresses(&up.host, up.port)
+                .await
+                .map_err(Error::other)?;
+            TcpStream::connect(addrs.as_slice()).await
+        } else {
+            TcpStream::connect((up.host.as_str(), up.port)).await
+        }
+    })
+    .await
+    .map_err(|_| Error::new(ErrorKind::TimedOut, "upstream timeout"))?
 }
 
 /// Only plain socks4 resolves the destination locally: the protocol has no
@@ -621,12 +634,7 @@ async fn connect_via_steps(
 ) -> std::io::Result<ProxyStream> {
     let target = socks_target_host(&up.scheme, t_host, t_port, timeout).await?;
     let target = target.as_str();
-    let addr = format!("{}:{}", host_for_connect(&up.host), up.port);
-    let stream = match tokio::time::timeout(timeout, TcpStream::connect(addr.as_str())).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(Error::new(ErrorKind::TimedOut, "upstream timeout")),
-    };
+    let stream = connect_upstream(up, timeout).await?;
     stream.set_nodelay(true).ok();
     match up.scheme.as_str() {
         "socks5" | "socks5h" => {

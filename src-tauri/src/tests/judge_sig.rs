@@ -1,6 +1,5 @@
-use crate::baseline::{wants_direct_ip, Baseline};
-use crate::commands::check::{answered_in_clear, candidate_budget, CheckConfig};
-use crate::judge::check_answer_signature;
+use crate::baseline::wants_direct_ip;
+use crate::commands::check::{candidate_budget, CheckConfig};
 use crate::judge_sig::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -38,8 +37,15 @@ fn key_json() -> String {
     format!(r#"{{"alg":"ed25519","key_id":"56475aa7","public_key":"{PUBLIC}"}}"#)
 }
 
-/// A local server that gives every HTTP request one answer and counts them.
-/// The HTTPS attempt that comes first fails, as on a judge without TLS.
+async fn fetch_test_key(judge_url: &str, timeout: Duration, https_only: bool) -> KeyLookup {
+    fetch_key_with(judge_url, https_only, move |_| async move {
+        crate::http::build_client_no_redirects(timeout)
+    })
+    .await
+}
+
+/// A local server that gives every key or judge request one answer and counts
+/// them. The HTTPS attempt that comes first fails, as on a judge without TLS.
 async fn key_server(status: &'static str, body: String) -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -51,7 +57,7 @@ async fn key_server(status: &'static str, body: String) -> (String, Arc<AtomicUs
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 let n = conn.read(&mut buf).await.unwrap_or(0);
-                if !buf[..n].starts_with(b"GET /key") {
+                if !buf[..n].starts_with(b"GET /key") && !buf[..n].starts_with(b"GET /judge") {
                     return;
                 }
                 counter.fetch_add(1, Ordering::SeqCst);
@@ -105,24 +111,32 @@ fn judge_keys_and_urls() {
         Some("https://host/svc/key")
     );
     assert_eq!(
-        judge_query("http://h/judge", Some("1.2.3.4"), "n0nce123"),
+        judge_query("http://h/judge", Some("1.2.3.4"), Some("n0nce123")),
         "http://h/judge?direct_ip=1.2.3.4&nonce=n0nce123"
     );
     assert_eq!(
-        judge_query("http://h/judge?x=1", Some(""), "n0nce123"),
+        judge_query("http://h/judge?x=1", Some(""), Some("n0nce123")),
         "http://h/judge?x=1&nonce=n0nce123"
     );
     assert_eq!(
         judge_query(
             "https://h/judge?nonce=old&x=1&direct_ip=192.0.2.1&%6Eonce=encoded#fragment",
             Some("203.0.113.7"),
-            "new"
+            Some("new")
         ),
         "https://h/judge?x=1&direct_ip=203.0.113.7&nonce=new#fragment"
     );
     assert_eq!(
-        judge_query("https://h/judge?direct_ip=192.0.2.1", None, "new"),
+        judge_query("https://h/judge?direct_ip=192.0.2.1", None, Some("new")),
         "https://h/judge?nonce=new"
+    );
+    assert_eq!(
+        judge_query(
+            "http://h/generate_204?direct_ip=192.0.2.1&nonce=old&x=1",
+            None,
+            None
+        ),
+        "http://h/generate_204?x=1"
     );
     let n = new_nonce();
     assert_eq!(n.len(), 24);
@@ -243,7 +257,7 @@ async fn key_lookup_tells_no_key_from_no_answer() {
         let body = body.to_string();
         async move {
             let (url, _) = key_server(status, body).await;
-            fetch_key(&url, t, false).await
+            fetch_test_key(&url, t, false).await
         }
     };
     assert_eq!(lookup("200 OK", &key_json()).await, KeyLookup::Key(key()));
@@ -275,7 +289,7 @@ async fn key_lookup_tells_no_key_from_no_answer() {
         .unwrap()
         .port();
     assert_eq!(
-        fetch_key(&format!("http://127.0.0.1:{port}/judge"), t, false).await,
+        fetch_test_key(&format!("http://127.0.0.1:{port}/judge"), t, false).await,
         KeyLookup::Unavailable
     );
 }
@@ -294,21 +308,40 @@ Location: {target}"
         .into_boxed_str(),
     );
     let (url, asked) = key_server(status, String::new()).await;
-    let found = fetch_key(&url, Duration::from_secs(5), false).await;
+    let found = fetch_test_key(&url, Duration::from_secs(5), false).await;
     assert_eq!(found, KeyLookup::Unavailable);
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     assert_eq!(served.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn a_run_makes_one_more_key_request_at_most() {
+async fn direct_judge_requests_reject_private_targets() {
     let (url, requests) = key_server("200 OK", key_json()).await;
-    let baseline = Baseline {
-        judge_key: KeyLookup::Key(old_key()),
-        judge_key_source: Some((url, Duration::from_secs(5))),
-        ..Baseline::default()
-    };
-    let check = |body, sig| check_answer_signature(&baseline, NONCE, DIRECT_IP, body, sig);
+    let t = Duration::from_secs(5);
+    assert_eq!(fetch_key(&url, t, false).await, KeyLookup::Unavailable);
+    assert_eq!(crate::judge::fetch_direct_judge_sha(&url, t).await, None);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_run_makes_one_more_key_request_at_most() {
+    async fn check(
+        first: &KeyLookup,
+        retry: &tokio::sync::OnceCell<KeyLookup>,
+        url: &str,
+        body: &[u8],
+        signature: Option<&str>,
+    ) -> SignatureCheck {
+        let second = retry
+            .get_or_init(|| fetch_test_key(url, Duration::from_secs(5), false))
+            .await;
+        check_signature(first, async { second }, NONCE, DIRECT_IP, body, signature).await
+    }
+
+    let (url, requests) = key_server("200 OK", key_json()).await;
+    let first = KeyLookup::Key(old_key());
+    let retry = tokio::sync::OnceCell::new();
+    let check = |body, signature| check(&first, &retry, &url, body, signature);
     assert_eq!(check(BODY, Some(SIG)).await, SignatureCheck::Valid);
     assert_eq!(check(b"{}", Some(SIG)).await, SignatureCheck::Invalid);
     assert_eq!(check(BODY, None).await, SignatureCheck::Invalid);
@@ -319,39 +352,24 @@ async fn a_run_makes_one_more_key_request_at_most() {
 async fn a_key_from_https_is_not_replaced_over_http() {
     let (url, requests) = key_server("200 OK", key_json()).await;
     let t = Duration::from_secs(5);
-    assert!(key_over_http(&fetch_key(&url, t, false).await));
+    assert!(key_over_http(&fetch_test_key(&url, t, false).await));
     assert_eq!(requests.swap(0, Ordering::SeqCst), 1);
 
-    assert_eq!(fetch_key(&url, t, true).await, KeyLookup::Unavailable);
+    let second = fetch_test_key(&url, t, true).await;
+    assert_eq!(second, KeyLookup::Unavailable);
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 
-    let baseline = Baseline {
-        judge_key: KeyLookup::Key(JudgeKey {
-            over_tls: true,
-            ..old_key()
-        }),
-        judge_key_source: Some((url, t)),
-        ..Baseline::default()
-    };
+    let first = KeyLookup::Key(JudgeKey {
+        over_tls: true,
+        ..old_key()
+    });
     // The answer really was signed by the key on offer, but that key only came
     // over plain HTTP, so it cannot replace one that TLS vouched for.
     assert_eq!(
-        check_answer_signature(&baseline, NONCE, DIRECT_IP, BODY, Some(SIG)).await,
+        check_signature(&first, async { &second }, NONCE, DIRECT_IP, BODY, Some(SIG)).await,
         SignatureCheck::Invalid
     );
     assert_eq!(requests.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn a_redirect_to_https_hides_the_request() {
-    assert!(answered_in_clear(
-        "http://j/judge?a=1",
-        "http://j/judge?a=1"
-    ));
-    assert!(!answered_in_clear("http://j/judge", "https://j/judge"));
-    assert!(!answered_in_clear("http://j/judge", "HTTPS://j/judge"));
-    assert!(!answered_in_clear("https://j/judge", "https://j/judge"));
-    assert!(!answered_in_clear("https://j/judge", "http://j/judge"));
 }
 
 #[test]
@@ -379,6 +397,13 @@ fn judge_http_url_only_in_judge_mode() {
         cfg(false, "http://judge.example.com/judge").judge_http_url,
         None
     );
+    for url in [
+        "http://127.0.0.1:8000/judge",
+        "http://[::1]:8000/judge",
+        "http://judge.local/judge",
+    ] {
+        assert_eq!(cfg(true, url).judge_http_url, None, "{url}");
+    }
 
     // The extra HTTP request needs our direct IP and one more timeout.
     let flags = cfg(true, "http://judge.example.com/judge").flags();

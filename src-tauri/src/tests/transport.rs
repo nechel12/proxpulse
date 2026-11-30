@@ -115,6 +115,7 @@ fn forward_request_adds_proxy_auth_once() {
         pass: Some("p".into()),
         latency: None,
         country: None,
+        public_only: false,
     };
     let body = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\nBODY";
     let hdr_end = body
@@ -151,6 +152,7 @@ fn forward_request_replaces_client_proxy_auth() {
         pass: Some("p".into()),
         latency: None,
         country: None,
+        public_only: false,
     };
     let body = b"GET http://example.com/ HTTP/1.1\r\nProxy-Authorization: Basic old\r\n\r\n";
     let hdr_end = body
@@ -176,6 +178,7 @@ fn forward_request_strips_client_auth_without_upstream_creds() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     };
     let body = b"GET http://example.com/ HTTP/1.1\r\nproxy-authorization: Basic old\r\nHost: example.com\r\n\r\nBODY";
     let hdr_end = body
@@ -213,6 +216,7 @@ fn forward_request_strips_hop_by_hop_headers() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     };
     let body = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nConnection: Upgrade, X-Hop\r\nX-Hop: local\r\nX-End: kept\r\nTE: trailers\r\nTrailer: X-Checksum\r\nUpgrade: websocket\r\n\r\n";
     let hdr_end = find_header_end(body).unwrap();
@@ -240,6 +244,7 @@ fn forward_request_strips_connection_options_without_breaking_body_framing() {
         pass: None,
         latency: None,
         country: None,
+        public_only: false,
     };
     let body = b"POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Hop\r\nX-Hop: local\r\nX-End: kept\r\nTE: trailers\r\nTrailer: X-Checksum\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
     let stripped = prepare_forward_request(body, find_header_end(body).unwrap(), &up);

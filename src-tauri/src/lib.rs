@@ -15,6 +15,7 @@ mod extract;
 mod http;
 mod judge;
 mod judge_sig;
+mod judge_trust;
 use baseline::*;
 use judge::*;
 mod netguard;
@@ -50,16 +51,37 @@ use commands::prefs::{
 use commands::speed::speed_test;
 use commands::tray::{refresh_tray_menu, update_tray_status, TrayState};
 use commands::webhook::send_webhooks;
+use judge_trust::{inspect_judge_key, pin_judge_key, rotate_judge_key, JudgeTrustState};
 
 // ================= results =================
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeStatus {
+    Verified,
+    Unverified,
+    Invalid,
+    Busy,
+    Unavailable,
+    NotConfigured,
+    #[default]
+    NotChecked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "ProxyResultWire", from = "ProxyResultWire")]
 pub struct ProxyResult {
     pub proxy: String,
     /// Normalized URL actually used for the check (keeps the real scheme).
     pub url: String,
     pub proto: String,
-    pub alive: bool,
+    pub transport_reachable: Option<bool>,
+    pub target_response_valid: Option<bool>,
+    pub target_confirmed: Option<bool>,
+    pub judge_status: JudgeStatus,
+    /// Original `alive` from a pre-evidence export. Its presence marks the
+    /// whole result as unverified legacy; it never becomes target evidence.
+    pub legacy_alive: Option<bool>,
     pub latency_ms: Option<u64>,
     pub jitter_ms: Option<u64>,
     pub success_rate: f32,
@@ -79,14 +101,167 @@ pub struct ProxyResult {
     pub error: Option<String>,
     /// Deep checks skipped because their concurrency limit or the geo API
     /// cooldown was hit ("geo", "anon", "tamper", "tls"): run again for them.
-    #[serde(default)]
     pub skipped: Vec<String>,
     /// Reachability of the sites chosen for the check, through this proxy.
-    #[serde(default)]
     pub sites: Vec<SiteProbe>,
     /// Exit IP in DNS blocklists; None when not checked.
-    #[serde(default)]
     pub dnsbl: Option<dnsbl::DnsblResult>,
+}
+
+impl ProxyResult {
+    /// A target confirmed by the active mode, with no authentication failure.
+    /// This is the only result eligible for automatic generic use.
+    pub fn target_usable(&self) -> bool {
+        self.legacy_alive.is_none()
+            && self.target_confirmed == Some(true)
+            && self.judge_status != JudgeStatus::Invalid
+    }
+
+    /// A definitive negative result, as opposed to busy, timeout or no check.
+    pub fn confirmed_failure(&self) -> bool {
+        self.legacy_alive.is_none()
+            && !self.target_usable()
+            && (self.target_confirmed == Some(false) || self.transport_reachable == Some(false))
+    }
+
+    /// Whether result fields may update geo data. Judge mode clears untrusted
+    /// HTTP fields before a result can become usable; HTTPS evidence is separate.
+    pub fn geo_evidence_allowed(&self) -> bool {
+        self.target_usable()
+    }
+
+    /// Deprecated wire compatibility, never an input to application decisions.
+    pub fn compatibility_alive(&self) -> bool {
+        self.target_usable()
+    }
+}
+
+/// JSON/IPC representation. Keeping `alive` here, rather than in `ProxyResult`,
+/// makes it impossible for a serialized legacy flag to diverge from evidence.
+#[derive(Serialize, Deserialize)]
+struct ProxyResultWire {
+    proxy: String,
+    url: String,
+    proto: String,
+    #[serde(default)]
+    alive: Option<bool>,
+    latency_ms: Option<u64>,
+    jitter_ms: Option<u64>,
+    success_rate: f32,
+    attempts: u32,
+    ip: Option<String>,
+    country: Option<String>,
+    country_code: Option<String>,
+    city: Option<String>,
+    isp: Option<String>,
+    org: Option<String>,
+    asn: Option<String>,
+    ip_type: Option<String>,
+    anonymity: Option<String>,
+    tamper: Option<String>,
+    tls: Option<String>,
+    tls_info: Option<String>,
+    error: Option<String>,
+    #[serde(default)]
+    skipped: Vec<String>,
+    #[serde(default)]
+    sites: Vec<SiteProbe>,
+    #[serde(default)]
+    dnsbl: Option<dnsbl::DnsblResult>,
+    #[serde(default)]
+    transport_reachable: Option<bool>,
+    #[serde(default)]
+    target_response_valid: Option<bool>,
+    #[serde(default)]
+    target_confirmed: Option<bool>,
+    #[serde(default)]
+    judge_status: Option<JudgeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_alive: Option<bool>,
+}
+
+impl From<ProxyResult> for ProxyResultWire {
+    fn from(r: ProxyResult) -> Self {
+        let alive = r.compatibility_alive();
+        Self {
+            proxy: r.proxy,
+            url: r.url,
+            proto: r.proto,
+            alive: Some(alive),
+            latency_ms: r.latency_ms,
+            jitter_ms: r.jitter_ms,
+            success_rate: r.success_rate,
+            attempts: r.attempts,
+            ip: r.ip,
+            country: r.country,
+            country_code: r.country_code,
+            city: r.city,
+            isp: r.isp,
+            org: r.org,
+            asn: r.asn,
+            ip_type: r.ip_type,
+            anonymity: r.anonymity,
+            tamper: r.tamper,
+            tls: r.tls,
+            tls_info: r.tls_info,
+            error: r.error,
+            skipped: r.skipped,
+            sites: r.sites,
+            dnsbl: r.dnsbl,
+            transport_reachable: r.transport_reachable,
+            target_response_valid: r.target_response_valid,
+            target_confirmed: r.target_confirmed,
+            judge_status: Some(r.judge_status),
+            legacy_alive: r.legacy_alive,
+        }
+    }
+}
+
+impl From<ProxyResultWire> for ProxyResult {
+    fn from(w: ProxyResultWire) -> Self {
+        let legacy = w.legacy_alive.is_none()
+            && w.alive.is_some()
+            && w.transport_reachable.is_none()
+            && w.target_response_valid.is_none()
+            && w.target_confirmed.is_none()
+            && w.judge_status.is_none();
+        let judge_status = w.judge_status.unwrap_or_default();
+        let target_confirmed = if judge_status == JudgeStatus::Invalid {
+            Some(false)
+        } else {
+            w.target_confirmed
+        };
+        Self {
+            proxy: w.proxy,
+            url: w.url,
+            proto: w.proto,
+            transport_reachable: (!legacy).then_some(w.transport_reachable).flatten(),
+            target_response_valid: (!legacy).then_some(w.target_response_valid).flatten(),
+            target_confirmed: (!legacy).then_some(target_confirmed).flatten(),
+            judge_status,
+            legacy_alive: w.legacy_alive.or(if legacy { w.alive } else { None }),
+            latency_ms: w.latency_ms,
+            jitter_ms: w.jitter_ms,
+            success_rate: w.success_rate,
+            attempts: w.attempts,
+            ip: w.ip,
+            country: w.country,
+            country_code: w.country_code,
+            city: w.city,
+            isp: w.isp,
+            org: w.org,
+            asn: w.asn,
+            ip_type: w.ip_type,
+            anonymity: w.anonymity,
+            tamper: w.tamper,
+            tls: w.tls,
+            tls_info: w.tls_info,
+            error: w.error,
+            skipped: w.skipped,
+            sites: w.sites,
+            dnsbl: w.dnsbl,
+        }
+    }
 }
 
 /// One site requested through a proxy: any HTTP answer means reachable.
@@ -250,7 +425,10 @@ pub fn run() {
             stop_pool_api,
             pool_api_status,
             history_size,
-            clear_history
+            clear_history,
+            inspect_judge_key,
+            pin_judge_key,
+            rotate_judge_key
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -263,6 +441,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app.manage(std::sync::Arc::new(JudgeTrustState::load(app.handle())));
             if let Some(icon) = app.default_window_icon().cloned() {
                 TrayIconBuilder::with_id("main")
                     .icon(icon)

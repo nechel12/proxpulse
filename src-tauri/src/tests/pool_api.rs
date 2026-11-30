@@ -21,6 +21,7 @@ fn up(scheme: &str, host: &str, country: &str, latency: u64) -> Upstream {
         pass: None,
         latency: Some(latency),
         country: Some(country.into()),
+        public_only: false,
     }
 }
 

@@ -2,10 +2,9 @@
 //! address and the reference page and certificate that answers through a
 //! proxy are compared with.
 
-use crate::commands::check::{is_tls_target, CheckFlags};
-use crate::http::{
-    build_client, looks_like_ip, read_body_capped, BODY_LIMIT_PAGE, BODY_LIMIT_SMALL, TAMPER_URL,
-};
+use crate::commands::check::{is_tls_target, CheckFlags, Expect};
+use crate::http::{looks_like_ip, read_body_capped, BODY_LIMIT_PAGE, BODY_LIMIT_SMALL, TAMPER_URL};
+use crate::netguard::build_guarded_client;
 use crate::tls::tls_direct_fp;
 use crate::{body_hash, judge_sig};
 use std::time::{Duration, Instant};
@@ -25,6 +24,8 @@ pub(crate) struct Baseline {
     pub(crate) judge_key_source: Option<(String, Duration)>,
     /// The one further `/key` request of a run, shared by all its checks.
     pub(crate) judge_key_retry: tokio::sync::OnceCell<judge_sig::KeyLookup>,
+    /// Manual and scheduled runs use the same persistent key trust store.
+    pub(crate) judge_key_trust: Option<std::sync::Arc<crate::judge_trust::JudgeTrustState>>,
 }
 
 impl Default for Baseline {
@@ -38,6 +39,7 @@ impl Default for Baseline {
             judge_key: judge_sig::KeyLookup::NotSigned,
             judge_key_source: None,
             judge_key_retry: tokio::sync::OnceCell::new(),
+            judge_key_trust: None,
         }
     }
 }
@@ -67,7 +69,8 @@ pub(crate) fn cache_fresh(ts: Instant, ttl: Duration) -> bool {
 /// probe, or a judge reached over plain HTTP.
 pub(crate) fn wants_direct_ip(flags: &CheckFlags, test_url: &str) -> bool {
     if flags.judge {
-        !is_tls_target(test_url) || flags.judge_http.is_some()
+        flags.judge_http.is_some()
+            || (!is_tls_target(test_url) && Expect::for_url(test_url, true) == Expect::Judge)
     } else {
         flags.anon
     }
@@ -75,7 +78,9 @@ pub(crate) fn wants_direct_ip(flags: &CheckFlags, test_url: &str) -> bool {
 
 /// Our address as one of these services sees it: api.ipify.org answers with
 /// the bare address, a judge's `/ip` with `{"ip": ...}`.
-async fn lookup_direct_ip(client: &reqwest::Client, url: &str) -> Option<String> {
+async fn lookup_direct_ip(url: &str, timeout: Duration) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let client = build_guarded_client(&url, timeout).await.ok()?;
     let r = client.get(url).send().await.ok()?;
     if !r.status().is_success() {
         return None;
@@ -109,11 +114,10 @@ pub(crate) async fn fetch_baseline(
                 }
             }
         }
-        let c = build_client(None, timeout, true).ok()?;
-        let mut found = lookup_direct_ip(&c, "https://api.ipify.org").await;
+        let mut found = lookup_direct_ip("https://api.ipify.org", timeout).await;
         if found.is_none() {
             if let Some(url) = &judge_ip {
-                found = lookup_direct_ip(&c, url).await;
+                found = lookup_direct_ip(url, timeout).await;
             }
         }
         let t = found?;
@@ -132,8 +136,9 @@ pub(crate) async fn fetch_baseline(
                 }
             }
         }
-        let c = build_client(None, timeout, true).ok()?;
-        let r = c.get(TAMPER_URL).send().await.ok()?;
+        let url = reqwest::Url::parse(TAMPER_URL).ok()?;
+        let client = build_guarded_client(&url, timeout).await.ok()?;
+        let r = client.get(url).send().await.ok()?;
         if !r.status().is_success() {
             return None;
         }

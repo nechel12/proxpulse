@@ -73,18 +73,23 @@ pub(crate) fn is_disallowed_url_host(url: &reqwest::Url) -> bool {
     lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
 }
 
-/// Validate a user-supplied URL and resolve its host. DNS must not point to a
-/// private address, because the URL import and webhooks must not reach local
-/// services. Returns the address to pin for the request, if any.
-pub(crate) async fn resolve_public_target(
-    url: &reqwest::Url,
-) -> Result<Option<(String, SocketAddr)>, String> {
+pub(crate) fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("bad url".to_string());
     }
     if is_disallowed_url_host(url) {
         return Err("private address".to_string());
     }
+    Ok(())
+}
+
+/// Validate a user-supplied URL and resolve its host. DNS must not point to a
+/// private address, because direct requests must not reach local services.
+/// Returns the address to pin for the request, if any.
+pub(crate) async fn resolve_public_target(
+    url: &reqwest::Url,
+) -> Result<Option<(String, SocketAddr)>, String> {
+    validate_public_url(url)?;
     let host = url
         .host_str()
         .ok_or_else(|| "bad url".to_string())?
@@ -95,20 +100,34 @@ pub(crate) async fn resolve_public_target(
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
-    let mut chosen: Option<SocketAddr> = None;
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
+    let addr = resolve_public_addresses(&host, port).await?[0];
+    Ok(Some((host, addr)))
+}
+
+/// Validate every DNS answer and return the addresses to use for the actual
+/// connection. Looking the name up again after validation would lose the guard.
+pub(crate) async fn resolve_public_addresses(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, String> {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") {
+        return Err("private address".to_string());
+    }
+    let addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| short_error(&e.to_string()))?;
+    let mut public = Vec::new();
     for addr in addrs {
         if is_disallowed_ip(addr.ip()) {
             return Err("private address".to_string());
         }
-        if chosen.is_none() {
-            chosen = Some(addr);
-        }
+        public.push(addr);
     }
-    let addr = chosen.ok_or_else(|| "no address".to_string())?;
-    Ok(Some((host, addr)))
+    if public.is_empty() {
+        return Err("no address".to_string());
+    }
+    Ok(public)
 }
 
 /// Client for user-supplied URLs: ignores the ambient system proxy, reuses the
@@ -136,6 +155,16 @@ pub(crate) async fn build_guarded_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subscription_addresses_are_vetted_before_dialing() {
+        assert!(resolve_public_addresses("127.0.0.1", 1080).await.is_err());
+        assert!(resolve_public_addresses("localhost.", 1080).await.is_err());
+        assert_eq!(
+            resolve_public_addresses("1.1.1.1", 443).await.unwrap(),
+            vec!["1.1.1.1:443".parse().unwrap()]
+        );
+    }
 
     #[test]
     fn rejects_private_targets() {
