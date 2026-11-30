@@ -105,7 +105,7 @@ describe("visibleRange", () => {
 describe("exit IP and ASN grouping", () => {
   const a = alive("1.0.0.1:80", { ip: "9.9.9.9", asn: "AS100 Host", latency_ms: 300 });
   const b = alive("1.0.0.2:80", { ip: "9.9.9.9", asn: "AS100 Host", latency_ms: 100 });
-  const c = alive("1.0.0.3:80", { ip: "8.8.8.8", asn: "AS100 Host", latency_ms: 200 });
+  const c = alive("1.0.0.3:80", { ip: "8.8.8.8", asn: "100", latency_ms: 200 });
   const rows = [a, b, c, dead];
 
   it("keeps the fastest alive proxy per group in the original order", () => {
@@ -119,13 +119,14 @@ describe("exit IP and ASN grouping", () => {
 });
 
 describe("DNSBL filter", () => {
-  it("keeps clean or listed proxies and skips unchecked ones", () => {
+  it("skips unchecked and inconclusive results when filtering for clean proxies", () => {
     const listed = alive("1.0.0.9:80", { dnsbl: { listed: ["Spamhaus"], unknown: [] } });
-    const clean = alive("1.0.0.8:80", { dnsbl: { listed: [], unknown: ["Spamhaus"] } });
-    const rows = [listed, clean, de];
+    const clean = alive("1.0.0.8:80", { dnsbl: { listed: [], unknown: [] } });
+    const unknown = alive("1.0.0.7:80", { dnsbl: { listed: [], unknown: ["Spamhaus"] } });
+    const rows = [listed, clean, unknown, de];
     expect(filterResults(rows, { ...NO_FILTERS, dnsbl: "listed" })).toEqual([listed]);
     expect(filterResults(rows, { ...NO_FILTERS, dnsbl: "clean" })).toEqual([clean]);
-    expect(filterResults(rows, NO_FILTERS)).toHaveLength(3);
+    expect(filterResults(rows, NO_FILTERS)).toHaveLength(4);
   });
 });
 

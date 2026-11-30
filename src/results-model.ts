@@ -49,7 +49,8 @@ export function filterResults(results: ProxyResult[], f: ResultFilters): ProxyRe
     if (f.anon && (r.anonymity ?? "unknown") !== f.anon) return false;
     if (f.country && countryOf(r) !== f.country) return false;
     if (f.site && !(r.sites ?? []).some((s) => s.ok && siteHost(s.url) === f.site)) return false;
-    if (f.dnsbl && (!r.dnsbl || (r.dnsbl.listed.length > 0) !== (f.dnsbl === "listed"))) return false;
+    if (f.dnsbl === "listed" && !r.dnsbl?.listed.length) return false;
+    if (f.dnsbl === "clean" && (!r.dnsbl || r.dnsbl.listed.length || r.dnsbl.unknown.length)) return false;
     if (f.tamper === "clean" && isModified(r)) return false;
     if (f.tamper === "modified" && !isModified(r)) return false;
     if (f.tamper === "unverified" && r.tamper !== "unverified") return false;
@@ -64,7 +65,9 @@ export function filterResults(results: ProxyResult[], f: ResultFilters): ProxyRe
 
 function groupKey(r: ProxyResult, by: Exclude<Dedupe, "">): string | null {
   if (!r.alive) return null;
-  return (by === "ip" ? r.ip : r.asn?.split(/\s/)[0]) || null;
+  if (by === "ip") return r.ip || null;
+  const asn = r.asn?.trim().split(/\s/, 1)[0];
+  return asn?.replace(/^AS(?=\d+$)/i, "") || null;
 }
 
 /**
