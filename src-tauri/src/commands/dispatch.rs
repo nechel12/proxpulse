@@ -1043,7 +1043,9 @@ pub(crate) fn upstream_from_item(
     let (normalized, _) = normalize_proxy(source, "http")?;
     let up = Upstream {
         latency,
-        country,
+        // A check result or an older file may carry more than the settings
+        // import's limit; the country is a label, not a paragraph.
+        country: country.map(|c| c.chars().take(64).collect()),
         ..Upstream::from_url(raw, &normalized)?
     };
     Some((normalized, up))

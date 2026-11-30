@@ -246,6 +246,13 @@ fn dispatch_item_preserves_normalized_scheme() {
     assert_eq!(explicit.url, "socks5://1.2.3.4:1080");
 }
 
+#[test]
+fn dispatch_country_text_is_capped() {
+    let long = "x".repeat(500);
+    let (_, up) = upstream_from_item("http://1.2.3.4:8080", None, None, Some(long)).unwrap();
+    assert_eq!(up.country.as_deref().map(str::len), Some(64));
+}
+
 #[tokio::test]
 async fn store_pool_keeps_normalized_url_and_country() {
     let st = DispatchState::default();

@@ -48,7 +48,17 @@ fn parse_judge_body(body: &str) -> Option<JudgeBody> {
         return None;
     }
     jb.content_sha256.make_ascii_lowercase();
+    // Text from a judge is a label, not a paragraph: cap it before it reaches
+    // rows, history, exports and the pool.
+    jb.geo.country = cap_text(jb.geo.country, 64);
+    jb.geo.country_code = cap_text(jb.geo.country_code, 8);
+    jb.geo.city = cap_text(jb.geo.city, 64);
+    jb.geo.aso = cap_text(jb.geo.aso, 128);
     Some(jb)
+}
+
+fn cap_text(value: Option<String>, max: usize) -> Option<String> {
+    value.map(|v| v.chars().take(max).collect())
 }
 
 pub(crate) fn judge_body_ok(body: &str) -> bool {
@@ -271,4 +281,23 @@ pub(crate) fn judge_ip_url(judge_url: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| base.strip_prefix("http://"))?;
     Some(format!("https://{rest}/ip"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn judge_geo_text_is_capped() {
+        let long = "x".repeat(1000);
+        let body = format!(
+            r#"{{"ip":"1.1.1.1","headers":{{}},"xff_chain":[],"anonymity":"elite","ip_type":"datacenter","geo":{{"ip":"1.1.1.1","country":"{long}","country_code":"{long}","city":"{long}","asn":1,"aso":"{long}"}},"content_version":1,"content_sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        let jb = parse_judge_body(&body).expect("valid judge body");
+        assert_eq!(jb.geo.country.unwrap().chars().count(), 64);
+        assert_eq!(jb.geo.country_code.unwrap().chars().count(), 8);
+        assert_eq!(jb.geo.city.unwrap().chars().count(), 64);
+        assert_eq!(jb.geo.aso.unwrap().chars().count(), 128);
+    }
 }
