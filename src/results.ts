@@ -1,6 +1,5 @@
 import type { ProxyResult } from "./types.ts";
 import {
-  errorText,
   anonShort,
   escapeHtml,
   geoShort,
@@ -26,6 +25,7 @@ import { siteHost, siteSummary } from "./sites.ts";
 import { speedLabel } from "./speed-client.ts";
 import { historyTitle, uptimeClass, uptimeLabel } from "./history.ts";
 import type { Translate } from "./ui-types.ts";
+import { resultReasonKey, resultStatus, targetUsable } from "./result-state.ts";
 
 export type RowAction = "copy" | "recheck" | "speed" | "pool" | "remove";
 
@@ -273,7 +273,7 @@ export class ResultsView {
     const menu = $("row-menu");
     if (!menu || !this.deps) return;
     const rows = this.selectedRows();
-    const alive = rows.filter((r) => r.alive).length;
+    const alive = rows.filter((r) => targetUsable(r)).length;
     const label = (act: RowAction, text: string, disabled = false) => {
       const b = menu.querySelector<HTMLButtonElement>(`button[data-act="${act}"]`);
       if (!b) return;
@@ -360,7 +360,7 @@ export class ResultsView {
 function sitesCell(r: ProxyResult, t: Translate): string {
   const sum = siteSummary(r);
   if (!sum) {
-    const skipped = r.alive && (r.skipped ?? []).includes("sites");
+    const skipped = targetUsable(r) && (r.skipped ?? []).includes("sites");
     return skipped
       ? `<td><span class="dim" title="${escapeHtml(t("skipped_hint"))}">${escapeHtml(t("skipped_short"))}</span></td>`
       : "<td>—</td>";
@@ -397,9 +397,11 @@ export type RowContext = {
  */
 export function rowCells(r: ProxyResult, i: number, c: RowContext): string {
   const t = c.t;
-  const pill = r.alive ? `<span class="pill alive">${t("pill_alive")}</span>` : `<span class="pill dead">${t("pill_dead")}</span>`;
+  const status = resultStatus(r);
+  const pill = `<span class="pill ${status}">${t(`pill_${status}`)}</span>`;
+  const confirmed = targetUsable(r);
   const ping = r.latency_ms == null ? "-" : `${r.latency_ms} ms`;
-  const an = anonShort(r.anonymity);
+  const an = confirmed ? anonShort(r.anonymity) : { txt: "—", cls: "" };
   const tls = tlsShort(r.tls);
   const marks = [
     r.tamper === "modified" ? `<span class="anon-trans" title="${escapeHtml(t("tamper_modified_t"))}">?mod</span>` : "",
@@ -410,15 +412,15 @@ export function rowCells(r: ProxyResult, i: number, c: RowContext): string {
       : "",
   ].join(" ");
   // Several "different" proxies often leave through one exit IP.
-  const same = r.ip ? c.shared.get(r.ip) ?? 0 : 0;
+  const same = confirmed && r.ip ? c.shared.get(r.ip) ?? 0 : 0;
   const shared = same > 1 ? ` <span class="geo-tag" title="${escapeHtml(t("same_ip_t", { n: same }))}">×${same}</span>` : "";
-  const info = r.alive ? `${escapeHtml(r.ip ?? "ok")}${shared} ${marks}` : escapeHtml(errorText(r.error ?? "fail", t));
+  const info = confirmed ? `${escapeHtml(r.ip ?? "ok")}${shared} ${marks}` : escapeHtml(t(resultReasonKey(r)));
   const infoTitle = escapeHtml(rowTitle(r));
   // An empty cell for a stage skipped at its limit gets an explanation
   // instead of looking like "no data".
   const skipped = new Set(r.skipped ?? []);
   const cell = (stage: string, txt: string) =>
-    r.alive && txt === "—" && skipped.has(stage)
+    confirmed && txt === "—" && skipped.has(stage)
       ? `<span class="dim" title="${escapeHtml(t("skipped_hint"))}">${escapeHtml(t("skipped_short"))}</span>`
       : escapeHtml(txt);
   return (
@@ -426,8 +428,8 @@ export function rowCells(r: ProxyResult, i: number, c: RowContext): string {
     `<td>${pill}</td><td class="cell-err" title="${infoTitle}">${info}</td>` +
     `<td class="${pingClass(r.latency_ms)}">${ping}</td>` +
     `<td>${escapeHtml(stabilityShort(r))}</td><td class="${an.cls}">${cell("anon", an.txt)}</td>` +
-    `<td class="cell-geo" title="${infoTitle}">${cell("geo", geoShort(r))}</td>` +
-    `<td>${escapeHtml(r.ip_type ?? "-")}</td>` +
+    `<td class="cell-geo" title="${infoTitle}">${cell("geo", confirmed ? geoShort(r) : "—")}</td>` +
+    `<td>${escapeHtml(confirmed ? r.ip_type ?? "-" : "-")}</td>` +
     `<td class="${tls.cls}" title="${infoTitle}">${cell("tls", tls.txt)}</td>` +
     sitesCell(r, t) +
     speedCell(r, t) +

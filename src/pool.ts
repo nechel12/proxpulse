@@ -9,6 +9,8 @@ export type PoolItem = {
   url: string;
   latency: number | null;
   country: string | null;
+  /** Subscription entries are only allowed to dial public IP addresses. */
+  publicOnly?: boolean;
   /** Results of earlier checks; filled in by the UI. */
   history?: HistSummary;
 };
@@ -147,7 +149,7 @@ export class PoolView {
     if (sort === "ping") rows = [...rows].sort((a, b) => (a.latency ?? 1e12) - (b.latency ?? 1e12));
     else if (sort === "country") rows = [...rows].sort((a, b) => (a.country ?? "~~~").localeCompare(b.country ?? "~~~"));
     else if (sort === "score") {
-      rows = [...rows].sort((a, b) => (b.history?.score ?? -1) - (a.history?.score ?? -1) || (a.latency ?? 1e12) - (b.latency ?? 1e12));
+      rows = [...rows].sort((a, b) => (b.history?.targetScore ?? -1) - (a.history?.targetScore ?? -1) || (a.latency ?? 1e12) - (b.latency ?? 1e12));
     }
 
     if (rows.length === 0) {

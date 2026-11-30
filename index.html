@@ -23,6 +23,7 @@
         <div class="stat"><label data-i18n="stat_total">Всего</label><b id="st-total">0</b></div>
         <div class="stat ok"><label data-i18n="stat_alive">Живые</label><b id="st-alive">0</b></div>
         <div class="stat bad"><label data-i18n="stat_dead">Мёртвые</label><b id="st-dead">0</b></div>
+        <div class="stat"><label data-i18n="stat_unknown">Неизвестно</label><b id="st-unknown">0</b></div>
         <div class="stat"><label data-i18n="stat_ping">Ср. пинг</label><b id="st-ping">—</b></div>
       </div>
       <button id="btn-tray" class="icon-btn" data-i18n-title="tray_hide" data-i18n-aria="tray_hide">⇲</button>
@@ -131,6 +132,18 @@
               <button type="button" id="judge-full" class="seg-btn active" data-i18n="judge_full">Полная</button>
             </div>
             <div class="hint" data-i18n="judge_hint">HTTPS — доступность, пинг и гео. HTTP — анонимность и целостность (ответ подписан Judge).</div>
+            <details class="adv" id="judge-key-block">
+              <summary data-i18n="judge_key_title">Доверие к подписи Judge</summary>
+              <div class="adv-body">
+                <div class="checks">
+                  <button type="button" id="btn-judge-key" class="btn ghost" data-i18n="judge_key_inspect">Проверить ключ</button>
+                  <span class="hint" data-i18n="judge_key_help">Первый ключ запоминается. Другой ключ блокируется до вашего подтверждения.</span>
+                </div>
+                <div id="judge-key-status" class="hint" aria-live="polite"></div>
+                <label class="fld"><span data-i18n="judge_key_pin_label">Заранее закрепить SHA-256 открытого ключа</span><input id="judge-key-pin" spellcheck="false" autocomplete="off" data-i18n-ph="judge_key_pin_ph" placeholder="64 шестнадцатеричных символа" /></label>
+                <button type="button" id="btn-judge-pin" class="btn ghost" data-i18n="judge_key_pin_save">Сохранить отпечаток</button>
+              </div>
+            </details>
           </div>
 
           <div class="target-foot">
@@ -203,6 +216,7 @@
             <button data-f="all" class="chip active" aria-pressed="true"><span data-i18n="chip_all">Все</span> <b id="f-all">0</b></button>
             <button data-f="alive" class="chip ok" aria-pressed="false"><span data-i18n="chip_alive">Живые</span> <b id="f-alive">0</b></button>
             <button data-f="dead" class="chip bad" aria-pressed="false"><span data-i18n="chip_dead">Мёртвые</span> <b id="f-dead">0</b></button>
+            <button data-f="unknown" class="chip" aria-pressed="false"><span data-i18n="chip_unknown">Неизвестно</span> <b id="f-unknown">0</b></button>
           </div>
         </div>
 

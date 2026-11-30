@@ -6,6 +6,10 @@ const result = {
   proxy: "u:p@1.2.3.4:8080",
   url: "http://u:p@1.2.3.4:8080",
   alive: true,
+  transport_reachable: true,
+  target_response_valid: true,
+  target_confirmed: true,
+  judge_status: "not_configured",
   ip: "5.6.7.8",
   country: "Testland",
   country_code: "TL",
@@ -69,9 +73,13 @@ describe("GeoCacheStore", () => {
     expect(keys).not.toContain("http://10.0.0.1:80");
   });
 
-  it("ignores dead results", () => {
+  it("ignores unconfirmed, unsigned and invalid results", () => {
     const store = new GeoCacheStore();
-    store.learn([{ ...result, alive: false }]);
+    store.learn([
+      { ...result, alive: false, target_confirmed: null, judge_status: "unavailable" },
+      { ...result, target_confirmed: null, judge_status: "unverified" },
+      { ...result, target_confirmed: false, judge_status: "invalid" },
+    ]);
     expect(store.fresh()).toHaveLength(0);
   });
 

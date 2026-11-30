@@ -17,6 +17,7 @@ export function applyAutoPool(
     url: p.url,
     latency: p.latency,
     country: p.country ?? null,
+    ...(p.publicOnly ? { publicOnly: true } : {}),
   })));
   after();
 }

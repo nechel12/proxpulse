@@ -15,23 +15,29 @@ import {
 import type { ProxyResult } from "./types.ts";
 
 function alive(proxy: string, extra: Partial<ProxyResult> = {}): ProxyResult {
-  return { ...deadStub(proxy, ""), proto: "HTTP", alive: true, error: null, success_rate: 1, ...extra };
+  return { ...deadStub(proxy, ""), proto: "HTTP", transport_reachable: true, target_response_valid: true, target_confirmed: true, judge_status: "not_configured", alive: true, error: null, success_rate: 1, ...extra };
+}
+
+function failed(proxy: string, error: string): ProxyResult {
+  return { ...deadStub(proxy, error), transport_reachable: false };
 }
 
 const de = alive("1.1.1.1:80", { latency_ms: 300, country: "Germany", anonymity: "elite", proto: "HTTP" });
 const us = alive("2.2.2.2:1080", { latency_ms: 100, country: "United States", anonymity: "transparent", proto: "SOCKS5" });
 const unknown = alive("3.3.3.3:80", { latency_ms: null, anonymity: null });
-const dead = deadStub("4.4.4.4:80", "timeout");
-const all = [de, us, unknown, dead];
+const dead = failed("4.4.4.4:80", "connection refused");
+const timeout = deadStub("5.5.5.5:80", "timeout");
+const all = [de, us, unknown, dead, timeout];
 
 describe("filterResults", () => {
   it("combines status, protocol, anonymity, country and text", () => {
-    expect(filterResults(all, NO_FILTERS)).toHaveLength(4);
+    expect(filterResults(all, NO_FILTERS)).toHaveLength(5);
     expect(filterResults(all, { ...NO_FILTERS, status: "dead" })).toEqual([dead]);
+    expect(filterResults(all, { ...NO_FILTERS, status: "unknown" })).toEqual([timeout]);
     expect(filterResults(all, { ...NO_FILTERS, proto: "SOCKS5" })).toEqual([us]);
     expect(filterResults(all, { ...NO_FILTERS, anon: "unknown", status: "alive" })).toEqual([unknown]);
     expect(filterResults(all, { ...NO_FILTERS, country: "Germany" })).toEqual([de]);
-    expect(filterResults(all, { ...NO_FILTERS, query: " TIMEOUT " })).toEqual([dead]);
+    expect(filterResults(all, { ...NO_FILTERS, query: " TIMEOUT " })).toEqual([timeout]);
   });
 
   it("filters by answer integrity", () => {
@@ -49,16 +55,16 @@ describe("filterResults", () => {
 describe("sortResults", () => {
   it("sorts both ways and keeps empty values last", () => {
     const ping = sortResults(all, { key: "ping", dir: "asc" }).map((r) => r.proxy);
-    expect(ping).toEqual([us.proxy, de.proxy, unknown.proxy, dead.proxy]);
+    expect(ping).toEqual([us.proxy, de.proxy, unknown.proxy, dead.proxy, timeout.proxy]);
     const desc = sortResults(all, { key: "ping", dir: "desc" }).map((r) => r.proxy);
-    expect(desc).toEqual([de.proxy, us.proxy, unknown.proxy, dead.proxy]);
+    expect(desc).toEqual([de.proxy, us.proxy, unknown.proxy, dead.proxy, timeout.proxy]);
   });
 
   it("orders anonymity by strength and keeps ties stable", () => {
     const anon = sortResults(all, { key: "anon", dir: "asc" }).map((r) => r.proxy);
-    expect(anon).toEqual([de.proxy, us.proxy, unknown.proxy, dead.proxy]);
+    expect(anon).toEqual([de.proxy, us.proxy, unknown.proxy, dead.proxy, timeout.proxy]);
     const status = sortResults(all, { key: "status", dir: "asc" }).map((r) => r.proxy);
-    expect(status).toEqual([de.proxy, us.proxy, unknown.proxy, dead.proxy]);
+    expect(status).toEqual([de.proxy, us.proxy, unknown.proxy, timeout.proxy, dead.proxy]);
   });
 
   it("compares numbers inside text naturally", () => {
@@ -78,7 +84,7 @@ describe("re-check merging", () => {
   it("replaces re-checked entries in place", () => {
     const revived = alive(dead.proxy, { latency_ms: 50 });
     const merged = mergeResults(all, [revived]);
-    expect(merged).toHaveLength(4);
+    expect(merged).toHaveLength(5);
     expect(merged[3]).toBe(revived);
     expect(defaultOrder(merged)[0]).toBe(revived);
   });
@@ -132,12 +138,12 @@ describe("DNSBL filter", () => {
 
 describe("one per group keeps what has no group", () => {
   it("keeps an alive proxy whose ASN is unknown", () => {
-    const base = { alive: true, proto: "HTTP" } as ProxyResult;
+    const base = alive("a", { proto: "HTTP" });
     const rows = [
       { ...base, proxy: "a", asn: "AS1 X", latency_ms: 50 },
       { ...base, proxy: "b", asn: "AS1 X", latency_ms: 20 },
       { ...base, proxy: "c", asn: null, latency_ms: 10 },
-    ] as ProxyResult[];
+    ];
     expect(onePerGroup(rows, "asn").map((r) => r.proxy)).toEqual(["b", "c"]);
   });
 });

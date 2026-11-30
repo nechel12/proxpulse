@@ -19,6 +19,11 @@ const base: ProxyResult = {
   url: "http://user:pass@1.2.3.4:8080",
   proto: "HTTP",
   alive: true,
+  transport_reachable: true,
+  target_response_valid: true,
+  target_confirmed: true,
+  judge_status: "not_configured",
+  legacy_alive: null,
   latency_ms: 120,
   jitter_ms: 5,
   success_rate: 0.75,
@@ -62,7 +67,7 @@ describe("format helpers", () => {
     expect(poolCountry(base)).toBe("TL");
     expect(stabilityShort(base)).toContain("75%");
     expect(stabilityShort({ ...base, attempts: 1 })).toBe("—");
-    expect(stabilityShort({ ...base, alive: false })).toBe("—");
+    expect(stabilityShort({ ...base, target_confirmed: null, judge_status: "unavailable", alive: false })).toBe("—");
   });
 
   it("includes TLS status in the tooltip", () => {

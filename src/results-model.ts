@@ -4,8 +4,9 @@
 import { geoShort } from "./format.ts";
 import { siteHost } from "./sites.ts";
 import type { ProxyResult } from "./types.ts";
+import { confirmedFailure, geoEvidenceAllowed, targetUsable } from "./result-state.ts";
 
-export type ResultFilter = "all" | "alive" | "dead";
+export type ResultFilter = "all" | "alive" | "dead" | "unknown";
 export type SortKey = "proxy" | "proto" | "status" | "ping" | "stab" | "anon" | "geo" | "iptype" | "tls" | "sites" | "speed" | "uptime" | "info";
 export type SortDir = "asc" | "desc";
 export type Sort = { key: SortKey; dir: SortDir } | null;
@@ -43,8 +44,9 @@ export function countryOf(r: ProxyResult): string {
 export function filterResults(results: ProxyResult[], f: ResultFilters): ProxyResult[] {
   const q = f.query.toLowerCase().trim();
   const rows = results.filter((r) => {
-    if (f.status === "alive" && !r.alive) return false;
-    if (f.status === "dead" && r.alive) return false;
+    if (f.status === "alive" && !targetUsable(r)) return false;
+    if (f.status === "dead" && !confirmedFailure(r)) return false;
+    if (f.status === "unknown" && (targetUsable(r) || confirmedFailure(r))) return false;
     if (f.proto && r.proto !== f.proto) return false;
     if (f.anon && (r.anonymity ?? "unknown") !== f.anon) return false;
     if (f.country && countryOf(r) !== f.country) return false;
@@ -64,16 +66,15 @@ export function filterResults(results: ProxyResult[], f: ResultFilters): ProxyRe
 }
 
 function groupKey(r: ProxyResult, by: Exclude<Dedupe, "">): string | null {
-  if (!r.alive) return null;
+  if (!geoEvidenceAllowed(r)) return null;
   if (by === "ip") return r.ip || null;
   const asn = r.asn?.trim().split(/\s/, 1)[0];
   return asn?.replace(/^AS(?=\d+$)/i, "") || null;
 }
 
 /**
- * The fastest alive proxy of each exit IP or ASN, in the original order. An
- * alive proxy whose IP or ASN is unknown (geo skipped at a limit) is kept:
- * it is in no group, so nothing stands for it.
+ * The fastest confirmed proxy of each trusted exit IP or ASN, in original order.
+ * Confirmed proxies without geo evidence are kept without forming a group.
  */
 export function onePerGroup(rows: ProxyResult[], by: Exclude<Dedupe, "">): ProxyResult[] {
   const best = new Map<string, ProxyResult>();
@@ -84,26 +85,27 @@ export function onePerGroup(rows: ProxyResult[], by: Exclude<Dedupe, "">): Proxy
     if (!cur || (r.latency_ms ?? 1e12) < (cur.latency_ms ?? 1e12)) best.set(key, r);
   }
   const keep = new Set(best.values());
-  return rows.filter((r) => keep.has(r) || (r.alive && !groupKey(r, by)));
+  return rows.filter((r) => keep.has(r) || (geoEvidenceAllowed(r) && !groupKey(r, by)));
 }
 
-/** How many alive proxies share each exit IP. */
+/** How many confirmed proxies share each trusted exit IP. */
 export function exitIpCounts(results: ProxyResult[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const r of results) {
-    if (r.alive && r.ip) counts.set(r.ip, (counts.get(r.ip) ?? 0) + 1);
+    if (geoEvidenceAllowed(r) && r.ip) counts.set(r.ip, (counts.get(r.ip) ?? 0) + 1);
   }
   return counts;
 }
 
 const ANON_RANK: Record<string, number> = { elite: 0, anonymous: 1, transparent: 2 };
+const statusRank = (r: ProxyResult) => targetUsable(r) ? 0 : confirmedFailure(r) ? 2 : 1;
 
 /** The value a column sorts by; null sorts last in both directions. */
 function sortValue(r: ProxyResult, key: SortKey): string | number | null {
   switch (key) {
     case "proxy": return r.proxy.toLowerCase();
     case "proto": return r.proto;
-    case "status": return r.alive ? 0 : 1;
+    case "status": return statusRank(r);
     case "ping": return r.latency_ms;
     case "stab": return r.jitter_ms;
     case "anon": return r.anonymity == null ? null : (ANON_RANK[r.anonymity] ?? 3);
@@ -113,8 +115,8 @@ function sortValue(r: ProxyResult, key: SortKey): string | number | null {
     case "tls": return r.tls;
     case "sites": return r.sites?.length ? r.sites.filter((s) => s.ok).length : null;
     case "speed": return r.speed?.ok ? r.speed.mbps : null;
-    case "uptime": return r.history ? r.history.uptime : null;
-    case "info": return r.alive ? r.ip : r.error;
+    case "uptime": return r.history?.targetScore ?? null;
+    case "info": return targetUsable(r) ? r.ip : r.error;
   }
 }
 
@@ -143,9 +145,10 @@ export function nextSort(current: Sort, key: SortKey): Sort {
   return current.dir === "asc" ? { key, dir: "desc" } : null;
 }
 
-/** The order a finished check shows: alive first, then by ping. */
+/** Confirmed targets first, unknown evidence next, definitive failures last. */
 export function defaultOrder(rows: ProxyResult[]): ProxyResult[] {
-  return [...rows].sort((a, b) => Number(b.alive) - Number(a.alive) || (a.latency_ms ?? 1e12) - (b.latency_ms ?? 1e12));
+  return [...rows].sort((a, b) => statusRank(a) - statusRank(b) ||
+    (a.latency_ms ?? 1e12) - (b.latency_ms ?? 1e12));
 }
 
 /** Replace re-checked entries in place; entries not re-checked stay as they are. */

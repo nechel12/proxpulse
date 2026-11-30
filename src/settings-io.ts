@@ -69,7 +69,7 @@ function pickOptions(raw: unknown): DispatcherOptions | undefined {
 }
 
 /** A dispatcher pool entry (`DispatchPoolItem` in dispatch.rs). */
-export type PoolEntry = { raw: string; url: string; latency: number | null; country: string | null };
+export type PoolEntry = { raw: string; url: string; latency: number | null; country: string | null; publicOnly?: boolean };
 
 /** A named pool in the file; its proxies only when the user chose to include them. */
 export type PoolFileEntry = PoolMeta & { items?: PoolEntry[] };
@@ -226,6 +226,7 @@ function pickPool(raw: unknown): PoolEntry[] | null {
       url: typeof p.url === "string" && p.url ? p.url : p.raw,
       latency: typeof p.latency === "number" && Number.isFinite(p.latency) && p.latency >= 0 ? Math.round(p.latency) : null,
       country: typeof p.country === "string" && p.country ? p.country.slice(0, 64) : null,
+      ...(p.publicOnly === true ? { publicOnly: true } : {}),
     });
   }
   return out;

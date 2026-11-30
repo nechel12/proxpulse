@@ -10,6 +10,10 @@ function res(proxy: string, sites: ReturnType<typeof probe>[], mbps?: number): P
   return {
     ...deadStub(proxy, ""),
     alive: true,
+    transport_reachable: true,
+    target_response_valid: true,
+    target_confirmed: true,
+    judge_status: "not_configured",
     error: null,
     sites,
     ...(mbps == null ? {} : { speed: { proxy, ok: true, connectMs: 1, tlsMs: 1, ttfbMs: 1, mbps, bytes: 1, error: null } }),

@@ -1,4 +1,5 @@
 import type { ProxyResult } from "./types.ts";
+import { geoEvidenceAllowed } from "./result-state.ts";
 import {
   type GeoEntry,
   type GeoFields,
@@ -97,7 +98,7 @@ export class GeoCacheStore {
   learn(list: ProxyResult[]): void {
     let changed = false;
     for (const r of list) {
-      if (!r.alive || r.ip == null) continue;
+      if (!geoEvidenceAllowed(r) || r.ip == null) continue;
       const key = geoKey(r);
       if (!key) continue;
       const next: GeoFields = {

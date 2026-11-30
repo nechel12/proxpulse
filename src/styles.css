@@ -333,7 +333,9 @@ tbody tr:hover { background: rgba(255,30,45,.06); }
 tr.empty td { text-align: center; color: var(--mut); padding: 30px; font-family: Inter, sans-serif; }
 .pill { padding: 2px 9px; border-radius: 20px; font-size: 11px; font-weight: 700; }
 .pill.alive { background: rgba(0,255,163,.12); color: var(--ok); border: 1px solid rgba(0,255,163,.4); }
-.pill.dead { background: rgba(255,45,63,.12); color: var(--bad); border: 1px solid rgba(255,45,63,.4); }
+.pill.dead, .pill.invalid { background: rgba(255,45,63,.12); color: var(--bad); border: 1px solid rgba(255,45,63,.4); }
+.pill.busy, .pill.unverified { color: var(--warn); border: 1px solid var(--line); }
+.pill.unknown, .pill.legacy { color: var(--mut); border: 1px solid var(--line); }
 .ping-fast { color: var(--ok); } .ping-mid { color: var(--warn); } .ping-slow { color: var(--bad); }
 .anon-elite { color: var(--ok); } .anon-anon { color: var(--warn); } .anon-trans { color: var(--bad); }
 .dim { color: var(--mut); cursor: help; }

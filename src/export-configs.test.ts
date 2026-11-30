@@ -4,7 +4,7 @@ import { buildClash, buildPac, buildProxifier, buildSingBox, buildTemplate, pars
 import type { ProxyResult } from "./types.ts";
 
 function res(url: string, latency: number, cc = "DE"): ProxyResult {
-  return { ...deadStub(url, ""), url, alive: true, error: null, latency_ms: latency, country_code: cc, ip: "9.9.9.9" };
+  return { ...deadStub(url, ""), url, transport_reachable: true, target_response_valid: true, target_confirmed: true, judge_status: "not_configured", alive: true, error: null, latency_ms: latency, country_code: cc, ip: "9.9.9.9" };
 }
 
 const list = [
@@ -67,5 +67,14 @@ describe("config exports", () => {
     const open = { ...list[0], proxy: "socks5://1.2.3.4:1080", url: "socks5://1.2.3.4:1080" };
     expect(buildTemplate([open], "{scheme}://{auth}{host}:{port}")).toBe("socks5://1.2.3.4:1080");
     expect(buildTemplate([list[0]], "{auth}")).toMatch(/@$/);
+  });
+
+  it("never places unconfirmed proxies in client configurations", () => {
+    const unknown = { ...list[0], target_confirmed: null, judge_status: "busy" as const };
+    const invalid = { ...list[1], target_confirmed: false, judge_status: "invalid" as const };
+    for (const build of [buildClash, buildSingBox, buildProxifier, buildPac]) {
+      expect(build([unknown, invalid])).not.toContain("1.2.3.4");
+      expect(build([unknown, invalid])).not.toContain("5.6.7.8");
+    }
   });
 });

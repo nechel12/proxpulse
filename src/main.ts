@@ -40,6 +40,9 @@ import { NetStatus } from "./net-status.ts";
 import { CHECK_LIMITS, clampInt, runCheckList, type CheckSettings } from "./check-client.ts";
 import { applyAutoPool, showAutoWebhook, type AutoPoolEvent, type AutoWebhookEvent } from "./auto-events.ts";
 import type { ProxyResult } from "./types.ts";
+import type { ResultFilter } from "./results-model.ts";
+import { confirmedFailure, targetUsable } from "./result-state.ts";
+import { judgeKeyNeedsRotation, judgeKeyText, type JudgeKeyInfo } from "./judge-key.ts";
 
 // Apply the theme before the first paint of the app.
 applyTheme(loadThemePref());
@@ -65,7 +68,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) =>
 
 let results: ProxyResult[] = [];
 const resultsView = new ResultsView();
-let filter: "all" | "alive" | "dead" = "all";
+let filter: ResultFilter = "all";
 let stopFlag = false;
 let running = false;
 let starting = false;
@@ -116,11 +119,12 @@ function setStatusT(key: string, params?: Record<string, string | number>) {
 
 /** The last run verified answers with a judge key that came over plain HTTP. */
 let keyOverHttp = false;
+let keyUntrusted = false;
 
 function renderKeyNote(): void {
   const note = $("status-note");
-  note.hidden = !keyOverHttp;
-  note.textContent = keyOverHttp ? t("st_key_http") : "";
+  note.hidden = !keyOverHttp && !keyUntrusted;
+  note.textContent = keyUntrusted ? t("judge_key_untrusted_run") : keyOverHttp ? t("st_key_http") : "";
 }
 
 const netStatus = new NetStatus();
@@ -182,26 +186,32 @@ function applyI18n() {
 
 function updateCounts() {
   let alive = 0;
+  let dead = 0;
   let latSum = 0;
   let latN = 0;
   for (const r of results) {
-    if (!r.alive) continue;
-    alive += 1;
-    if (r.latency_ms != null) {
-      latSum += r.latency_ms;
-      latN += 1;
+    if (targetUsable(r)) {
+      alive += 1;
+      if (r.latency_ms != null) {
+        latSum += r.latency_ms;
+        latN += 1;
+      }
+    } else if (confirmedFailure(r)) {
+      dead += 1;
     }
   }
-  const dead = results.length - alive;
+  const unknown = results.length - alive - dead;
   const avg = latN > 0 ? Math.round(latSum / latN) : null;
 
   ($("st-total") as HTMLElement).textContent = String(results.length);
   ($("st-alive") as HTMLElement).textContent = String(alive);
   ($("st-dead") as HTMLElement).textContent = String(dead);
+  ($("st-unknown") as HTMLElement).textContent = String(unknown);
   ($("st-ping") as HTMLElement).textContent = avg == null ? "—" : `${avg} ms`;
   ($("f-all") as HTMLElement).textContent = String(results.length);
   ($("f-alive") as HTMLElement).textContent = String(alive);
   ($("f-dead") as HTMLElement).textContent = String(dead);
+  ($("f-unknown") as HTMLElement).textContent = String(unknown);
   ($("foot-info") as HTMLElement).textContent =
     results.length === 0
       ? ""
@@ -246,7 +256,7 @@ function renderPool() {
 /** A check's alive rows into the shown pool. */
 function mergeAlive(rows: ProxyResult[]): void {
   const items = rows
-    .filter((r) => r.alive)
+    .filter(targetUsable)
     .map((r) => ({ raw: r.proxy, url: r.url, latency: r.latency_ms, country: poolCountry(r) }));
   pool.merge(items, maxPingMs, MAX_PROXIES);
 }
@@ -319,7 +329,7 @@ function isTauriRuntime(): boolean {
 let pingHist: PingPoint[] = [];
 
 function pushPingPoint(list: ProxyResult[] = results): void {
-  const alive = list.filter((r) => r.alive);
+  const alive = list.filter(targetUsable);
   const lat = alive
     .map((r) => r.latency_ms)
     .filter((x): x is number => x != null);
@@ -345,6 +355,7 @@ async function syncPool(notify: boolean): Promise<number> {
         url: p.url,
         latency: p.latency,
         country: p.country,
+        publicOnly: p.publicOnly,
       })),
     });
     if (notify) setStatusT("pool_synced", { n });
@@ -404,6 +415,7 @@ async function loadPoolItems(): Promise<void> {
       url: p.url,
       latency: p.latency,
       country: p.country ?? null,
+      publicOnly: p.publicOnly,
     })));
     poolLoaded = true;
     poolCounts.set(id, pool.count);
@@ -684,7 +696,7 @@ async function mergeIntoPool(id: string, alive: ProxyResult[]): Promise<void> {
   try {
     const items = await invoke<PoolItem[]>("get_dispatch_pool", { pool: id });
     const target = new PoolView();
-    target.set(items.map((p) => ({ raw: p.raw, url: p.url, latency: p.latency, country: p.country ?? null })));
+    target.set(items.map((p) => ({ ...p, country: p.country ?? null })));
     let maxPing = 0;
     try {
       maxPing = Math.max(0, Math.floor(Number(localStorage.getItem(scopedKey("pp-maxping", id))) || 0));
@@ -702,6 +714,7 @@ async function runList(list: string[], opts: { recheck: boolean; truncated: bool
   const targetPool = currentPool;
   stopFlag = false;
   keyOverHttp = false;
+  keyUntrusted = false;
   renderKeyNote();
   // A re-check keeps the other entries and replaces the re-checked ones.
   const base = opts.recheck ? results : null;
@@ -744,6 +757,9 @@ async function runList(list: string[], opts: { recheck: boolean; truncated: bool
       renderKeyNote();
     }, () => {
       unreachable = true;
+    }, () => {
+      keyUntrusted = true;
+      renderKeyNote();
     });
     results = base ? defaultOrder(mergeResults(base, fresh)) : fresh;
     // A re-check that reached nobody says nothing about the proxies: rows
@@ -773,7 +789,7 @@ async function runList(list: string[], opts: { recheck: boolean; truncated: bool
   setProgress(stopFlag ? checked.length : list.length, list.length);
 
   const secs = ((performance.now() - t0) / 1000).toFixed(1);
-  const alive = checked.filter((r) => r.alive).length;
+  const alive = checked.filter(targetUsable).length;
   if (stopFlag) setStatusT("st_stopped", { alive, total: checked.length });
   else if (unreachable) setStatusT("st_unreachable", { total: checked.length });
   else if (base) setStatusT("st_rechecked", { secs, alive, total: checked.length });
@@ -788,7 +804,7 @@ async function runList(list: string[], opts: { recheck: boolean; truncated: bool
     updateCounts();
     await syncPool(false);
   } else {
-    await mergeIntoPool(targetPool, checked.filter((r) => r.alive));
+    await mergeIntoPool(targetPool, checked.filter(targetUsable));
   }
   // A re-check of a few entries would distort the per-run ping history.
   if (!base) pushPingPoint(results);
@@ -853,9 +869,9 @@ async function rowAction(action: RowAction, rows: ProxyResult[]): Promise<void> 
   } else if (action === "recheck") {
     await recheck(rows.map((r) => r.proxy));
   } else if (action === "speed") {
-    await speedTest(rows.filter((r) => r.alive));
+    await speedTest(rows.filter(targetUsable));
   } else if (action === "pool") {
-    const alive = rows.filter((r) => r.alive);
+    const alive = rows.filter(targetUsable);
     const before = pool.count;
     mergeAlive(alive);
     renderPool();
@@ -878,7 +894,7 @@ async function rowAction(action: RowAction, rows: ProxyResult[]): Promise<void> 
 
 /** What the table shows, as the user sees it: filters, grouping and order. */
 function exportScope(): { list: ProxyResult[]; total: number } {
-  const keep = (r: ProxyResult) => includeDead || r.alive;
+  const keep = (r: ProxyResult) => includeDead || targetUsable(r);
   return {
     list: resultsView.shown(results, filter).filter(keep),
     total: results.filter(keep).length,
@@ -1038,7 +1054,7 @@ function initCheckControls() {
   });
   $("search").addEventListener("input", () => { resultsView.reset(); render(); });
   $("btn-recheck-dead").addEventListener("click", () => {
-    void recheck(results.filter((r) => !r.alive).map((r) => r.proxy));
+    void recheck(results.filter((r) => !targetUsable(r)).map((r) => r.proxy));
   });
   document.querySelectorAll(".chip").forEach((c) => {
     c.addEventListener("click", () => {
@@ -1224,6 +1240,49 @@ function initPresetsAndTarget() {
   $("check-settings").addEventListener("input", markCustomPreset);
   $("check-settings").addEventListener("change", markCustomPreset);
 
+  let lastJudgeKey: JudgeKeyInfo | null = null;
+  const showJudgeKey = (info: JudgeKeyInfo) => {
+    lastJudgeKey = info;
+    const text = judgeKeyText(info, t);
+    $("judge-key-status").textContent = text;
+    $("judge-key-status").title = text;
+  };
+  $("btn-judge-key").addEventListener("click", async () => {
+    $("judge-key-status").textContent = "…";
+    try {
+      const info = await invoke<JudgeKeyInfo>("inspect_judge_key", { judgeUrl: settings.judgeBase() });
+      showJudgeKey(info);
+      if (!judgeKeyNeedsRotation(info) || info.storageError || !info.pinnedFingerprint) return;
+      const confirmed = await askConfirm(t("judge_key_rotate_q", {
+        origin: info.origin,
+        old: info.pinnedFingerprint,
+        new: info.fingerprint,
+      }));
+      if (!confirmed) return;
+      const rotated = await invoke<JudgeKeyInfo>("rotate_judge_key", {
+        judgeUrl: info.origin,
+        fingerprint: info.fingerprint,
+      });
+      showJudgeKey(rotated);
+    } catch (e) {
+      $("judge-key-status").textContent = t("judge_key_error", { error: String(e).slice(0, 180) });
+    }
+  });
+  $("btn-judge-pin").addEventListener("click", async () => {
+    const field = $<HTMLInputElement>("judge-key-pin");
+    const fingerprint = field.value.trim();
+    const judgeUrl = lastJudgeKey?.origin ?? settings.judgeBase();
+    try {
+      if (lastJudgeKey && judgeKeyNeedsRotation(lastJudgeKey) && !(await askConfirm(t("judge_key_replace_q")))) return;
+      const origin = await invoke<string>("pin_judge_key", { judgeUrl, fingerprint });
+      field.value = "";
+      lastJudgeKey = null;
+      $("judge-key-status").textContent = `${t("judge_key_saved")}\n${origin}\nSHA-256: ${fingerprint.toLowerCase()}`;
+    } catch (e) {
+      $("judge-key-status").textContent = t("judge_key_error", { error: String(e).slice(0, 180) });
+    }
+  });
+
   // ip-api Pro key. The key is stored locally and is visible to checked
   // proxies (the request must originate from the proxy); see README.
   ($("chk-ipapi-pro") as HTMLInputElement).addEventListener("change", () => settings.saveIpapiSettings());
@@ -1313,7 +1372,7 @@ function initDiagnosticsAndUpdates(): Updater {
       platform: navigator.userAgent,
       lang,
       results: results.length,
-      alive: results.filter((r) => r.alive).length,
+      alive: results.filter(targetUsable).length,
       pool: pool.count,
       judge: settings.isJudgeMode() ? settings.effectiveTestUrl() : null,
       errors: errorLog.recent(20),

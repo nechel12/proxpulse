@@ -1,5 +1,6 @@
 // Pure display formatting helpers.
 import type { ProxyResult } from "./types.ts";
+import { targetUsable } from "./result-state.ts";
 
 export function pingClass(ms: number | null): string {
   if (ms == null) return "";
@@ -31,15 +32,23 @@ export function geoShort(r: ProxyResult): string {
 }
 
 export function stabilityShort(r: ProxyResult): string {
-  if (!r.alive) return "—";
+  if (!targetUsable(r)) return "—";
   if ((r.attempts ?? 1) <= 1) return "—";
   const j = r.jitter_ms == null ? "?" : `±${r.jitter_ms}`;
   const sr = `${Math.round((r.success_rate ?? 1) * 100)}%`;
   return `${j} ${sr}`;
 }
 
+const triState = (v: boolean | null): string => v == null ? "unknown" : String(v);
+
 export function rowTitle(r: ProxyResult): string {
-  const parts: string[] = [];
+  const parts: string[] = [
+    `transport ${triState(r.transport_reachable)}`,
+    `response ${triState(r.target_response_valid)}`,
+    `target ${triState(r.target_confirmed)}`,
+    `judge ${r.judge_status}`,
+  ];
+  if (typeof r.legacy_alive === "boolean") parts.push(`legacy alive=${r.legacy_alive} (unverified)`);
   if (r.ip) parts.push(`IP ${r.ip}`);
   if (r.country || r.city) parts.push(`geo ${[r.country, r.city].filter(Boolean).join(", ")}`);
   if (r.isp) parts.push(`isp ${r.isp}`);

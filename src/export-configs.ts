@@ -3,6 +3,7 @@
 // target format cannot express.
 
 import type { ProxyResult } from "./types.ts";
+import { targetUsable } from "./result-state.ts";
 
 export type ProxyParts = {
   scheme: string;
@@ -40,6 +41,7 @@ type Entry = { r: ProxyResult; p: ProxyParts; name: string };
 function entries(list: ProxyResult[], schemes: string[]): Entry[] {
   const used = new Map<string, number>();
   return list
+    .filter(targetUsable)
     .map((r) => ({ r, p: parseProxyUrl(r.url || r.proxy) }))
     .filter((e): e is { r: ProxyResult; p: ProxyParts } => !!e.p && schemes.includes(e.p.scheme))
     .sort((a, b) => (a.r.latency_ms ?? 1e12) - (b.r.latency_ms ?? 1e12))

@@ -1,10 +1,19 @@
 import type { HistSummary } from "./history.ts";
 
+export type JudgeStatus = "verified" | "unverified" | "invalid" | "busy" | "unavailable" | "not_configured" | "not_checked";
+
 export type ProxyResult = {
   proxy: string;
   url: string;
   proto: string;
+  /** @deprecated Compatibility output only; decisions use the evidence fields. */
   alive: boolean;
+  transport_reachable: boolean | null;
+  target_response_valid: boolean | null;
+  target_confirmed: boolean | null;
+  judge_status: JudgeStatus;
+  /** Original pre-evidence `alive`; a boolean value marks unverified legacy. */
+  legacy_alive?: boolean | null;
   latency_ms: number | null;
   jitter_ms: number | null;
   success_rate: number;
@@ -55,5 +64,6 @@ export type SpeedResult = {
 export type CheckEvent =
   | (ProxyResult & { kind: "result" })
   | { kind: "keyOverHttp" }
+  | { kind: "keyUntrusted" }
   | { kind: "unreachable" }
   | { kind: "done" };

@@ -33,6 +33,18 @@ describe("check client", () => {
     expect(out.map((r) => r.proxy)).toEqual(["1.2.3.4:80"]);
   });
 
+  it("reports an untrusted key without taking it for a result", async () => {
+    const result: CheckEvent = { ...deadStub("1.2.3.4:80", "bad signature"), kind: "result" };
+    backend.events = [{ kind: "keyUntrusted" }, result, { kind: "done" }];
+    const onKeyUntrusted = vi.fn();
+    const settings = { testUrl: "http://judge.example.com/judge" } as CheckSettings;
+
+    const out = await runCheckList(["1.2.3.4:80"], settings, [], undefined, undefined, undefined, undefined, onKeyUntrusted);
+
+    expect(onKeyUntrusted).toHaveBeenCalledOnce();
+    expect(out.map((r) => r.proxy)).toEqual(["1.2.3.4:80"]);
+  });
+
   it("reports an unreachable check server without taking it for a result", async () => {
     const result: CheckEvent = { ...deadStub("1.2.3.4:80", "timeout"), kind: "result" };
     backend.events = [result, { kind: "unreachable" }, { kind: "done" }];
