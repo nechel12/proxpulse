@@ -5,7 +5,7 @@ import { ResultsView, type RowAction } from "./results.ts";
 import { defaultOrder, mergeResults } from "./results-model.ts";
 import { SitesPanel } from "./sites.ts";
 import { fetchHistory } from "./history.ts";
-import { formatMbps, loadSpeedMb, runSpeedTest, saveSpeedMb } from "./speed-client.ts";
+import { formatMbps, loadSpeedMb, runSpeedTest, saveSpeedMb, speedTargets } from "./speed-client.ts";
 import { PoolView, type PoolItem } from "./pool.ts";
 import { exportList, type ExportKind } from "./export-panel.ts";
 import { loadPingHist, pushPingPointStats, renderPingGraph, type PingPoint } from "./pinggraph.ts";
@@ -828,7 +828,7 @@ async function speedTest(rows: ProxyResult[]): Promise<void> {
     setStatusT("speed_running", { done, total });
     setProgress(0, total);
     try {
-      await runSpeedTest(rows.map((r) => ({ proxy: r.proxy, url: r.url })), loadSpeedMb(), (s) => {
+      await runSpeedTest(speedTargets(rows, pool.items), loadSpeedMb(), (s) => {
         done += 1;
         if (s.ok && s.mbps != null) {
           ok += 1;

@@ -138,9 +138,17 @@ pub(crate) async fn download<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn measure(proxy: String, url: String, bytes: u64) -> SpeedResult {
+/// The upstream to measure, carrying the subscription restriction when the
+/// target came from a pool entry that must only dial public addresses.
+fn speed_upstream(url: &str, public_only: bool) -> Option<Upstream> {
+    let mut up = Upstream::from_url(url, url)?;
+    up.public_only = public_only;
+    Some(up)
+}
+
+async fn measure(proxy: String, url: String, bytes: u64, public_only: bool) -> SpeedResult {
     let deadline = Instant::now() + MEASURE_LIMIT;
-    let Some(up) = Upstream::from_url(&url, &url) else {
+    let Some(up) = speed_upstream(&url, public_only) else {
         return SpeedResult::failed(&proxy, "bad proxy url".to_string());
     };
     let mut result = SpeedResult::failed(&proxy, String::new());
@@ -182,6 +190,9 @@ async fn measure(proxy: String, url: String, bytes: u64) -> SpeedResult {
 pub(crate) struct SpeedTarget {
     proxy: String,
     url: String,
+    /// Set for entries from a subscription: they may only resolve publicly.
+    #[serde(default, rename = "publicOnly")]
+    public_only: bool,
 }
 
 #[tauri::command]
@@ -213,7 +224,7 @@ pub(crate) async fn speed_test(
             let limit = MEASURE_LIMIT + SPEED_TIMEOUT;
             let proxy = t.proxy.clone();
             Some(
-                tokio::time::timeout(limit, measure(t.proxy, t.url, bytes))
+                tokio::time::timeout(limit, measure(t.proxy, t.url, bytes, t.public_only))
                     .await
                     .unwrap_or_else(|_| SpeedResult::failed(&proxy, "timeout".to_string())),
             )
@@ -240,4 +251,27 @@ pub(crate) async fn speed_test(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_upstream_carries_the_public_only_restriction() {
+        let restricted = speed_upstream("http://127.0.0.1:8080", true).unwrap();
+        let open = speed_upstream("http://127.0.0.1:8080", false).unwrap();
+        assert!(restricted.public_only);
+        assert!(!open.public_only);
+    }
+
+    #[tokio::test]
+    async fn a_restricted_speed_target_refuses_a_private_proxy() {
+        let up = speed_upstream("http://127.0.0.1:9", true).unwrap();
+        let err = connect_via(&up, SPEED_HOST, 443, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("a restricted target connected to a private proxy");
+        assert!(err.to_string().contains("private"), "{err}");
+    }
 }

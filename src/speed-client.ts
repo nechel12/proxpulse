@@ -29,9 +29,23 @@ export function speedLabel(s: SpeedResult | undefined): string {
   return s.ok && s.mbps != null ? formatMbps(s.mbps) : "✗";
 }
 
+export type SpeedTarget = { proxy: string; url: string; publicOnly?: boolean };
+
+/**
+ * Result rows paired with the pool entry's subscription restriction, matched by
+ * the normalized URL. Rows outside the pool stay unrestricted.
+ */
+export function speedTargets(
+  rows: { proxy: string; url: string }[],
+  pool: { url: string; publicOnly?: boolean }[],
+): SpeedTarget[] {
+  const restricted = new Set(pool.filter((p) => p.publicOnly).map((p) => p.url));
+  return rows.map((r) => ({ proxy: r.proxy, url: r.url, publicOnly: restricted.has(r.url) }));
+}
+
 /** Measure download speed through each proxy; results arrive one by one. */
 export async function runSpeedTest(
-  targets: { proxy: string; url: string }[],
+  targets: SpeedTarget[],
   mb: number,
   onResult: (r: SpeedResult) => void,
 ): Promise<void> {
