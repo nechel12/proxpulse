@@ -30,7 +30,11 @@ The **Auto** tab re-checks the pool every N minutes; each
 - **Subscriptions** — up to 10 proxy list URLs are downloaded before every
   scheduled check; proxies not in the pool yet are checked with it, and the
   alive ones join it. The status shows how many each list had and how many
-  were new.
+  were new. Entries added by a subscription are checked and routed by the
+  dispatcher only through public IP addresses, with DNS validated before
+  dialing. The restriction is stored with the entry. Older pools did not
+  record where an entry came from; remove and fetch older subscription
+  entries again to apply the restriction to them.
 
 With **Send after each auto-check**, the pool is POSTed to up to 10 webhooks
 as TXT, JSON, CSV, a Telegram or Discord message, or a custom template

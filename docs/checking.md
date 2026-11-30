@@ -23,11 +23,22 @@ the direct control request must pass the same target-specific status and body
 checks; otherwise the run is treated as a local network or check-server problem
 and is not recorded in proxy history.
 
+Direct requests to a custom check target or judge (the control request, content
+baseline, `/key` and `/ip`) may reach only public IP addresses. Loopback,
+private, link-local and other local targets are rejected, including a public
+hostname whose DNS answer contains a local address; the vetted DNS address is
+pinned for the connection. These requests ignore system proxies and do not
+follow redirects. The check target itself must therefore be public, even though
+its ordinary checks go through proxies; a judge on `localhost` or a private LAN
+is not supported.
+
 The **ProxPulse Judge** mode uses a [ProxPulse Judge](https://github.com/nechel12/proxpulse-judge)
 instance: the built-in public one (`proxycheck.lmtunnel.com`) or your own
 server, entered as a host (`judge.example.com`, optionally with a port or a
 path). **Fast** checks liveness only (`/generate_204`); **Full** asks `/judge`
 for geo, IP type, anonymity and a content hash and replaces the deep checks.
+Fast over HTTP can report reachability and ping, but does not confirm the
+target or make a proxy eligible for the pool; use HTTPS Fast for that.
 The **HTTPS** and **HTTP** boxes decide how the judge is reached:
 
 | Choice | Through each proxy | Result |
@@ -53,11 +64,13 @@ The **HTTPS** and **HTTP** boxes decide how the judge is reached:
 > not prove integrity. In HTTPS + HTTP mode, geo from the HTTPS answer is kept.
 > A key that came over plain HTTP brings a note under the status line, because
 > it protects against the checked proxy but not against anyone on your path to
-> the judge. Your direct IP (`direct_ip`) goes only into HTTP requests. Existing
-> `direct_ip` and `nonce` query parameters are replaced rather than duplicated;
-> other query parameters and fragments are preserved. A judge
-> that redirects HTTP to HTTPS (such as Render) and proxies that allow only port
-> 443 give no anonymity; the proxy stays alive.
+> the judge. Your direct IP (`direct_ip`) goes only into the Full mode's HTTP
+> anonymity probe, where checked proxies can read it. Fast never sends it.
+> Each signed sample has its own nonce; existing `direct_ip` and `nonce` query
+> parameters are replaced. Other query parameters and fragments are preserved.
+> Judge redirects must keep the original scheme, host and port. Select HTTPS
+> directly for a Judge that redirects HTTP to HTTPS. In dual mode the HTTPS
+> result stands on its own if the HTTP probe cannot reach the Judge.
 
 A self-hosted judge for anonymity must answer over plain HTTP (for example
 `docker run -p 80:8000 -e TRUST_PROXY=0 ghcr.io/nechel12/proxpulse-judge`
@@ -65,7 +78,9 @@ on a server with a public IP: proxies connect to it from the internet). It
 signs with a key generated at startup; `SIGNING_KEY` is needed only to share one
 key between replicas or keep it across restarts. Serve `/key` over HTTPS too if
 you can: anyone on your own path to the judge can replace a key fetched over
-plain HTTP. See the
+plain HTTP. After a key is pinned over HTTPS, later runs do not fall back to
+HTTP. A missing or untrusted key stops the scheduled Full HTTP check without
+changing the pool. See the
 [judge's guide to signed answers](https://github.com/nechel12/proxpulse-judge/blob/main/docs/signing.md).
 
 > [!NOTE]
@@ -101,7 +116,8 @@ and the tooltip lists each with its time or code.
 **Site access**), look the exit IP up in Spamhaus ZEN, Barracuda, SpamCop and
 DroneBL, also in Judge mode (IPv4 only, cached for an hour). Scheduled checks
 skip them. `bl N` in the Info column means N lists have it; the tooltip names
-them, and a filter shows clean or listed proxies. The lookups go through your
+them, and a filter shows clean or listed proxies. Results with unanswered lists
+are excluded from the clean filter. The lookups go through your
 DNS resolver, so the list operators see the exit IPs you check. A list that
 does not answer within 4 s counts as unknown. Spamhaus refuses queries from
 large public resolvers (Google, Cloudflare, Quad9): with such a DNS its answer
@@ -129,7 +145,8 @@ the alive ones to the pool, remove from the list (also Delete). **Re-check
 dead** checks only the dead proxies again and updates their rows in place.
 
 - **Grouping** keeps the fastest proxy per exit IP or per ASN; proxies sharing
-  an exit IP are marked with ×N in the Info column.
+  an exit IP are marked with ×N in the Info column. The Judge and ip-api formats
+  for the same ASN are grouped together.
 - **Speed test** downloads 1–25 MB (set under the check parameters) from
   `speed.cloudflare.com` through up to three proxies at a time and shows
   Mbit/s, with the connect, TLS and first-byte times in the tooltip.

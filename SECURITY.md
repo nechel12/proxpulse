@@ -34,8 +34,8 @@ In scope:
 
 - Parsing of proxy lists, imported files and URL imports; handling of
   responses from checked proxies.
-- The guard for user-supplied URLs (webhooks, URL import): local and private
-  targets, DNS rebinding, redirects.
+- The guard for user-supplied URLs (check targets, direct judge lookups,
+  webhooks, URL import): local and private targets, DNS rebinding, redirects.
 - The local dispatchers: request parsing, upstream handling, header and
   credential forwarding, the optional login for local clients.
 - The local pool API: request parsing, the pool login and the `Host` check
@@ -72,17 +72,19 @@ Out of scope:
 ProxPulse is a desktop tool that trusts its local user. Checked proxies, their
 responses, imported lists and judge responses are untrusted input: response
 bodies are size-capped and rendered escaped. A signing judge's key is fetched
-directly, never through a checked proxy, over HTTPS when the judge serves it
-and otherwise over plain HTTP; an answer through a proxy that fails the
-signature is treated as modified. The key protects against the checked
+directly, never through a checked proxy, over HTTPS when the judge serves it.
+Pinning an HTTPS key prevents later fallback to HTTP. An answer through a
+proxy that fails the signature is treated as modified. The key protects against the checked
 proxies, not against someone on your own network path to an HTTP-only
-judge. Webhooks, URL imports and subscriptions may reach only public hosts,
-with DNS pinned per request: webhooks do not follow redirects, and every
-redirect of a URL import is checked like the original URL, so neither can be
-pointed at local services; subscription entries on this machine or its local
-network are skipped. The check target and your own judge are requested as
-entered, local addresses included, since a judge on your own network is a
-valid setup. Proxy credentials are sent to
+judge. Webhooks, URL imports, subscriptions and every direct request to a
+check target or judge may reach only public hosts, with DNS pinned per request.
+Direct control, content-baseline, key/IP and webhook requests do not follow
+redirects, and every redirect of a URL import is checked like the original URL,
+so none can be pointed at local services. The check target and your own judge
+must be public: `localhost`, private and LAN addresses are rejected.
+Proxied Judge requests only follow redirects within the original origin.
+New subscription entries keep a public-IP restriction in the pool; the checker
+and dispatcher dial the vetted DNS addresses. Proxy credentials are sent to
 webhooks only when explicitly enabled and only over HTTPS. The dispatchers
 and the pool API listen on loopback only, and the API refuses requests for
 other host names. Updates are verified with the minisign public key

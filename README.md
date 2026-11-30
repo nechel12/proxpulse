@@ -143,7 +143,9 @@ endpoint (`generate_204`, ipify, httpbin, ip-api, example.com) or your URL; a
 proxy is alive only when the target gives its own answer, so captive portals
 count as dead. **ProxPulse Judge** uses the built-in
 [judge](https://github.com/nechel12/proxpulse-judge) or your own: **Full**
-mode gets geo, IP type, anonymity and integrity in one request.
+mode gets geo, IP type, anonymity and integrity in one request. Custom targets
+and judges must resolve to public IPs: local and private addresses are rejected,
+and direct control, key and baseline requests do not follow redirects.
 
 Anonymity needs **plain HTTP**: inside an HTTPS tunnel the proxy can add
 nothing. The judge signs each answer, and ProxPulse checks the signature, so a

@@ -8,6 +8,29 @@ All notable changes to ProxPulse. The format follows
 
 ### Security
 
+- Judge probes follow redirects only within the configured scheme, host and
+  port. Repeated Full HTTP probes each use their own nonce and must
+  individually verify before counting toward the success rate. HTTP Fast
+  probes do not send the user's direct IP or count as target confirmation.
+- HTTPS Judge pins prevent later fallback to HTTP, including after a restart.
+  Scheduled Full HTTP checks leave their pools untouched if the Judge key
+  becomes unavailable or changes.
+- Keep the public-IP restriction on subscription entries after adding them
+  to the pool. Checks and the dispatcher pin the vetted addresses before
+  connecting. The Pool API uses one snapshot for login verification and
+  deciding whether to show upstream passwords.
+- Update `url`, `cookie`, and `rustix` to address RustSec advisories and
+  replace the yanked `async-executor` release.
+- Preserve literal percent sequences in proxy credentials from column formats.
+  Settings import reports partial failures without reloading the window, and
+  a failed Pool API port change preserves the current listener.
+- Group the same ASN together across Judge and ip-api formats. The clean
+  DNSBL filter excludes results from unanswered blocklists.
+- Direct requests to custom check targets and judges now use the same
+  public-only, DNS-pinned guard as URL imports and webhooks. Control,
+  content-baseline, `/key` and `/ip` requests refuse redirects and DNS answers
+  pointing to local services. Check targets and judges on `localhost` or private
+  networks are no longer supported.
 - Judge busy responses and malformed or incomplete `/judge` JSON no longer count
   as successful checks. Without a valid signature, an HTTP judge answer keeps
   only its liveness result: its exit IP, geo and anonymity are discarded, its
@@ -17,8 +40,6 @@ All notable changes to ProxPulse. The format follows
   An import keeps what its file does not mention (a file without dispatcher
   settings used to reset every dispatcher's login and country filter), and a
   running dispatcher whose login the new settings remove is stopped.
-- A judge's key that came over HTTPS is only replaced over HTTPS during a run,
-  so nobody on the direct path can force plain HTTP on the second key request.
 - A line with a scheme ProxPulse cannot speak (`vless://`, `trojan://`, `ss://`,
   or JSON whose `type` is `elite`) is no longer taken for a proxy. Such a line
   was "checked" with no proxy at all, straight from your own connection, and

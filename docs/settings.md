@@ -20,13 +20,17 @@ The **Settings** tab holds the app-wide options:
 - **Data**: export, import and reset of the settings as a JSON file (it holds
   webhook URLs, the ip-api key, the dispatcher logins and the named pools'
   settings, and the pools with their credentials only when you choose so on
-  export; import adds the file's pools up to ten in total and leaves what
+  export; import refuses files that would bring the total above ten pools and leaves what
   the file does not mention as it is; running dispatchers take an imported
   or reset login and country filter at once, and one whose login that
   removes is stopped rather than left open);
   **Copy** puts a diagnostics report (version, OS, install type, counters,
   recent errors) on the clipboard for bug reports; the error log; clearing
   the proxy history.
+
+An import that fails reports the error and keeps the window open. The
+application applies WebView settings after the backend steps finish; some
+backend changes may already be saved if a later step fails.
 
 **⇲** hides the window to the tray. The tray menu shows or hides the window,
 toggles the dispatcher and shows the next scheduled check and the webhook
