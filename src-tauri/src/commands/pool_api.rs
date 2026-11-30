@@ -298,10 +298,13 @@ async fn cooling(inner: &DispatchInner) -> HashSet<String> {
 
 /// A pool with a dispatcher login is listed and hands out its proxies only
 /// with the same login.
-async fn may_read(head: &str, inner: &DispatchInner) -> bool {
+async fn credential_access(head: &str, inner: &DispatchInner) -> Option<bool> {
     let auth = inner.options.lock().await;
-    auth.auth_user.is_empty()
-        || basic_auth_ok(head, "authorization", &auth.auth_user, &auth.auth_pass)
+    if auth.auth_user.is_empty() {
+        Some(false)
+    } else {
+        basic_auth_ok(head, "authorization", &auth.auth_user, &auth.auth_pass).then_some(true)
+    }
 }
 
 /// The answer to one request head.
@@ -326,7 +329,7 @@ pub(crate) async fn answer(head: &str, source: &PoolSource) -> Vec<u8> {
     if path == "/pools" {
         let mut rows = Vec::new();
         for (meta, inner) in &pools {
-            if may_read(head, inner).await {
+            if credential_access(head, inner).await.is_some() {
                 rows.push((meta.clone(), inner.pool.lock().await.len()));
             }
         }
@@ -352,13 +355,11 @@ pub(crate) async fn answer(head: &str, source: &PoolSource) -> Vec<u8> {
     let Some((_, inner)) = find_pool(&pools, q.pool.as_deref()) else {
         return Reply::error("404 Not Found", "unknown pool", q.json).bytes();
     };
-    if !may_read(head, inner).await {
+    let Some(credentials) = credential_access(head, inner).await else {
         let mut r = Reply::error("401 Unauthorized", "login required", q.json);
         r.extra = "WWW-Authenticate: Basic realm=\"ProxPulse\"\r\n";
         return r.bytes();
-    }
-    // may_read checked the login, when the pool has one.
-    let credentials = !inner.options.lock().await.auth_user.is_empty();
+    };
     let cooling = cooling(inner).await;
     let mut list = select(&inner.pool.lock().await, &q, &cooling);
     if list.is_empty() {
@@ -466,11 +467,12 @@ fn app_source(app: &AppHandle) -> PoolSource {
 async fn start_api(app: &AppHandle, port: u16) -> Result<u16, String> {
     let state = app.state::<PoolApiState>();
     let mut server = state.server.lock().await;
-    if let Some((_, h)) = server.take() {
-        h.abort();
-        // Wait until the old listener is gone, or restarting on the same
-        // port fails with "address in use".
-        let _ = h.await;
+    if server
+        .as_ref()
+        .is_some_and(|(current, h)| *current == port && !h.is_finished())
+    {
+        *state.last_error.lock().await = None;
+        return Ok(port);
     }
     let result = TcpListener::bind(("127.0.0.1", port)).await;
     let listener = match result {
@@ -481,18 +483,23 @@ async fn start_api(app: &AppHandle, port: u16) -> Result<u16, String> {
             return Err(msg);
         }
     };
+    // Keep serving on the old port when the replacement cannot bind.
+    if let Some((_, h)) = server.take() {
+        h.abort();
+        let _ = h.await;
+    }
     let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     *server = Some((bound, tokio::spawn(serve(listener, app_source(app)))));
     *state.last_error.lock().await = None;
     Ok(bound)
 }
 
-async fn remember(app: &AppHandle, enabled: bool, port: u16) {
+async fn remember(app: &AppHandle, enabled: bool, port: u16) -> Result<(), String> {
     let update = AppPrefsUpdate {
         pool_api: Some(PoolApiPrefs { enabled, port }),
         ..AppPrefsUpdate::default()
     };
-    let _ = update_prefs(app, update).await;
+    update_prefs(app, update).await.map(|_| ())
 }
 
 /// Start the API at launch when it was on.
@@ -509,7 +516,7 @@ pub(crate) async fn start_pool_api(app: AppHandle, port: u16) -> Result<String, 
         return Err("port must be 1-65535".to_string());
     }
     let bound = start_api(&app, port).await?;
-    remember(&app, true, bound).await;
+    remember(&app, true, bound).await?;
     Ok(format!("127.0.0.1:{bound}"))
 }
 
@@ -524,8 +531,7 @@ pub(crate) async fn stop_pool_api(app: AppHandle) -> Result<(), String> {
     // An earlier failed start is not the state of a stopped API.
     *state.last_error.lock().await = None;
     let port = app.state::<PrefsState>().get().pool_api.port;
-    remember(&app, false, port).await;
-    Ok(())
+    remember(&app, false, port).await
 }
 
 #[tauri::command]
