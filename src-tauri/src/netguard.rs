@@ -61,16 +61,24 @@ pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// One canonical form for a URL host: no DNS root dot, no IPv6 brackets,
+/// lowercase. The predicate and the resolver must agree on what is local.
+fn canonical_host(host: &str) -> String {
+    host.trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
 pub(crate) fn is_disallowed_url_host(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
         return true;
     };
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare.parse::<IpAddr>() {
+    let host = canonical_host(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
         return is_disallowed_ip(ip);
     }
-    let lower = bare.to_ascii_lowercase();
-    lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
 }
 
 pub(crate) fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
@@ -110,7 +118,7 @@ pub(crate) async fn resolve_public_addresses(
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, String> {
-    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    let name = canonical_host(host);
     if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") {
         return Err("private address".to_string());
     }
@@ -209,6 +217,10 @@ mod tests {
             "http://printer.local/list",
             "http://[::1]/list",
             "http://169.254.169.254/latest",
+            "http://localhost./list",
+            "http://foo.localhost./list",
+            "http://printer.local./list",
+            "http://127.0.0.1./list",
         ] {
             assert!(
                 is_disallowed_url_host(&reqwest::Url::parse(url).unwrap()),
@@ -217,6 +229,9 @@ mod tests {
         }
         assert!(!is_disallowed_url_host(
             &reqwest::Url::parse("https://raw.githubusercontent.com/a/b").unwrap()
+        ));
+        assert!(!is_disallowed_url_host(
+            &reqwest::Url::parse("https://example.com./a").unwrap()
         ));
     }
 
