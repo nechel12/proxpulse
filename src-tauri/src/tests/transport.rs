@@ -39,7 +39,7 @@ fn socks4_ipv6_policy() {
 async fn socks_local_dns_modes() {
     let timeout = Duration::from_secs(2);
     // socks4 has no hostname field, so it must resolve locally.
-    let local = socks_target_host("socks4", "localhost", 80, timeout)
+    let local = socks_target_host("socks4", "localhost", 80, timeout, false)
         .await
         .unwrap();
     // IPv4 even where the resolver lists ::1 first (Windows does).
@@ -48,17 +48,33 @@ async fn socks_local_dns_modes() {
 
     // SOCKS5 always lets the proxy resolve: no local DNS leak.
     for scheme in ["socks5", "socks5h", "socks4a"] {
-        let remote = socks_target_host(scheme, "localhost", 80, timeout)
+        let remote = socks_target_host(scheme, "localhost", 80, timeout, false)
             .await
             .unwrap();
         assert_eq!(remote, "localhost", "{scheme}");
     }
 
     assert_eq!(
-        socks_target_host("socks4", "127.0.0.1", 80, timeout)
+        socks_target_host("socks4", "127.0.0.1", 80, timeout, false)
             .await
             .unwrap(),
         "127.0.0.1"
+    );
+
+    // A subscription entry may only resolve public destinations.
+    for host in ["localhost", "127.0.0.1"] {
+        assert!(
+            socks_target_host("socks4", host, 80, timeout, true)
+                .await
+                .is_err(),
+            "{host}"
+        );
+    }
+    assert_eq!(
+        socks_target_host("socks4", "1.1.1.1", 80, timeout, true)
+            .await
+            .unwrap(),
+        "1.1.1.1"
     );
 }
 

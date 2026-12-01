@@ -588,14 +588,33 @@ async fn connect_upstream(up: &Upstream, timeout: Duration) -> std::io::Result<T
 /// SOCKS5 (both `socks5` and `socks5h`) always sends the hostname, so traffic
 /// routed through the dispatcher does not leak every visited domain to the
 /// local DNS resolver.
+///
+/// A subscription entry is restricted to public addresses. Its upstream host
+/// is vetted in `connect_upstream`; SOCKS4 also has to resolve the destination
+/// locally, so that lookup goes through the same guard. Manual entries keep
+/// their documented LAN support.
 pub(crate) async fn socks_target_host(
     scheme: &str,
     t_host: &str,
     t_port: u16,
     timeout: Duration,
+    public_only: bool,
 ) -> std::io::Result<String> {
     let local = scheme == "socks4";
-    if !local || t_host.parse::<IpAddr>().is_ok() {
+    if !local {
+        return Ok(t_host.to_string());
+    }
+    if public_only {
+        let addrs = crate::netguard::resolve_public_addresses(t_host, t_port)
+            .await
+            .map_err(Error::other)?;
+        return addrs
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .map(|a| a.ip().to_string())
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "socks4 target has no IPv4 address"));
+    }
+    if t_host.parse::<IpAddr>().is_ok() {
         return Ok(t_host.to_string());
     }
     match tokio::time::timeout(timeout, tokio::net::lookup_host((t_host, t_port))).await {
@@ -632,7 +651,7 @@ async fn connect_via_steps(
     t_port: u16,
     timeout: Duration,
 ) -> std::io::Result<ProxyStream> {
-    let target = socks_target_host(&up.scheme, t_host, t_port, timeout).await?;
+    let target = socks_target_host(&up.scheme, t_host, t_port, timeout, up.public_only).await?;
     let target = target.as_str();
     let stream = connect_upstream(up, timeout).await?;
     stream.set_nodelay(true).ok();
