@@ -33,9 +33,13 @@ The **Auto** tab re-checks the pool every N minutes; each
   were new. Entries added by a subscription are checked and routed by the
   dispatcher only through public IP addresses, with DNS validated before
   dialing; for SOCKS4, which resolves the destination locally, that lookup
-  also goes through the guard. The restriction is stored with the entry.
-  Older pools did not record where an entry came from; remove and fetch older
-  subscription entries again to apply the restriction to them.
+  also goes through the guard. The restriction is stored with the entry. On
+  every check, entries whose URL is still in a configured subscription are
+  marked automatically, so pools saved by older builds are upgraded on the
+  first check. Remove an entry and fetch it again only when its subscription
+  has been removed; such an entry can no longer be re-obtained. SOCKS5-style
+  proxies resolve the destination themselves, so the subscription's proxy
+  sees every destination hostname; that is inherent to the protocol.
 
 With **Send after each auto-check**, the pool is POSTed to up to 10 webhooks
 as TXT, JSON, CSV, a Telegram or Discord message, or a custom template
