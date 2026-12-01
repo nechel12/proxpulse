@@ -77,6 +77,17 @@ fn webhook_proxies(items: &[DispatchItem], include_credentials: bool) -> Vec<Str
         .collect()
 }
 
+/// The previous delivery as it must be compared. With credential sending off,
+/// a snapshot stored while credentials were on must not resurface passwords in
+/// the `removed` list of a later changes-only delivery.
+fn prior_for_changes(prev: Option<&HashSet<String>>, include_credentials: bool) -> HashSet<String> {
+    match prev {
+        Some(list) if !include_credentials => list.iter().map(|p| strip_credentials(p)).collect(),
+        Some(list) => list.clone(),
+        None => HashSet::new(),
+    }
+}
+
 fn csv_cell(s: &str) -> String {
     let guarded = if s
         .chars()
@@ -362,8 +373,10 @@ pub(crate) async fn send_webhooks_inner(
             Some(sent) => sent.lock().await.get(url.trim()).cloned(),
             None => None,
         };
-        let changes = (delivery.changes_only)
-            .then(|| Changes::between(&prev.clone().unwrap_or_default(), &current));
+        let changes = (delivery.changes_only).then(|| {
+            let prior = prior_for_changes(prev.as_ref(), opts.include_credentials);
+            Changes::between(&prior, &current)
+        });
         let retry = delivery.retry;
         set.spawn(async move {
             if prev.is_some() && changes.as_ref().is_some_and(Changes::is_empty) {
@@ -523,6 +536,24 @@ mod tests {
         assert_eq!(
             csv,
             "change,proxy,latency_ms\nadded,http://new:2,7\nremoved,http://old:1,\n"
+        );
+    }
+
+    #[test]
+    fn disabled_credentials_redact_removed_entries() {
+        let prev: HashSet<String> = ["http://user:secret@1.2.3.4:8080".to_string()].into();
+        let now = vec!["http://1.2.3.5:8080".to_string()];
+
+        let prior = prior_for_changes(Some(&prev), false);
+        let changes = Changes::between(&prior, &now);
+        assert_eq!(changes.removed, vec!["http://1.2.3.4:8080"]);
+        assert!(!changes.removed.iter().any(|p| p.contains("secret")));
+
+        let prior = prior_for_changes(Some(&prev), true);
+        let changes = Changes::between(&prior, &now);
+        assert_eq!(
+            changes.removed,
+            vec!["http://user:secret@1.2.3.4:8080".to_string()]
         );
     }
 
