@@ -173,6 +173,24 @@ pub(crate) fn new_entries(
     out
 }
 
+/// Mark every pool entry that a configured subscription still lists. This
+/// also upgrades entries saved by older builds, before `publicOnly` existed.
+pub(crate) fn restrict_subscription_items(
+    items: &mut [DispatchItem],
+    subscription_urls: &HashSet<String>,
+) {
+    for item in items {
+        let listed = item
+            .url
+            .as_deref()
+            .is_some_and(|url| subscription_urls.contains(url))
+            || subscription_urls.contains(&item.raw);
+        if listed {
+            item.public_only = true;
+        }
+    }
+}
+
 /// Whether a proxy line points into this machine or its local network. A
 /// subscription is someone else's list: its `127.0.0.1:7890` or
 /// `socks5://192.168.1.1:80` would get a connection and a request through it,
@@ -190,8 +208,9 @@ async fn fetch_subscriptions(
     urls: &[String],
     default_proto: &str,
     known: &mut HashSet<String>,
-) -> (Vec<String>, Vec<SubscriptionResult>) {
+) -> (Vec<String>, HashSet<String>, Vec<SubscriptionResult>) {
     let mut fresh = Vec::new();
+    let mut subscribed = HashSet::new();
     let mut results = Vec::new();
     for (index, url) in urls.iter().take(SUBSCRIPTIONS_MAX).enumerate() {
         let text = match fetch_url_text(url.clone()).await {
@@ -214,6 +233,15 @@ async fn fetch_subscriptions(
         .await
         .unwrap_or_default();
         let found = entries.len();
+        // Every line of a configured document is subscription-sourced, even
+        // if it is already in the pool: this is what upgrades a pool file
+        // written before `publicOnly` existed.
+        subscribed.extend(
+            entries
+                .iter()
+                .flat_map(|entry| normalize_candidates(entry, default_proto))
+                .map(|(url, _)| url),
+        );
         entries.retain(|e| !points_inside(e, default_proto));
         let room = SUBSCRIPTION_NEW_MAX.saturating_sub(fresh.len());
         let added = new_entries(entries, default_proto, known, room);
@@ -226,7 +254,7 @@ async fn fetch_subscriptions(
         });
         fresh.extend(added);
     }
-    (fresh, results)
+    (fresh, subscribed, results)
 }
 
 /// How often a running cycle reports its progress.
@@ -528,10 +556,11 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
         })
         .collect();
     let mut fresh = HashSet::new();
+    let mut subscribed = HashSet::new();
     if !settings.subscriptions.is_empty() {
         emit_auto_status(app, pool, "fetching", 0, urls.len(), None, None);
         let mut known: HashSet<String> = urls.iter().map(|p| p.raw.clone()).collect();
-        let (new, results) = fetch_subscriptions(
+        let (new, all, results) = fetch_subscriptions(
             &settings.subscriptions,
             &settings.check.default_proto,
             &mut known,
@@ -545,6 +574,14 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
             },
         );
         fresh = new.iter().cloned().collect();
+        subscribed = all;
+        // Upgrade entries saved before the flag existed before this cycle
+        // checks them, not only when the pool is next saved.
+        for input in &mut urls {
+            if subscribed.contains(&input.raw) {
+                input.public_only = true;
+            }
+        }
         urls.extend(new.into_iter().map(|raw| CheckInput {
             raw,
             public_only: true,
@@ -662,6 +699,7 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
             };
             crate::commands::history::record_results(app, &results).await;
             add_new_items(&mut merged, &results, &fresh, settings.max_ping_ms);
+            restrict_subscription_items(&mut merged.items, &subscribed);
             *disp.fails.lock().await = merged.fails;
             if removed > 0 {
                 backup_pool(app, &disp).await;

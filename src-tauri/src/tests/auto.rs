@@ -1,6 +1,6 @@
 use crate::commands::auto::*;
 use crate::commands::check::{dead_result, CheckConfig};
-use crate::commands::dispatch::{DispatchPoolItem, MAIN_POOL};
+use crate::commands::dispatch::{DispatchItem, DispatchPoolItem, MAIN_POOL};
 use crate::ProxyResult;
 use std::collections::{HashMap, HashSet};
 
@@ -184,6 +184,41 @@ fn auto_pool_preserves_unknown_and_removes_invalid_immediately() {
     assert_eq!(urls(&merged), vec!["http://busy:80"]);
     assert_eq!(merged.items[0].latency, Some(100));
     assert_eq!(merged.fails.get("http://busy:80"), Some(&1));
+}
+
+#[test]
+fn subscription_urls_upgrade_legacy_entries() {
+    let mut items = vec![
+        DispatchItem {
+            raw: "socks4://1.2.3.4:1080".into(),
+            url: Some("socks4://1.2.3.4:1080".into()),
+            latency: None,
+            country: None,
+            public_only: false,
+        },
+        DispatchItem {
+            raw: "http://5.6.7.8:8080".into(),
+            url: Some("http://5.6.7.8:8080".into()),
+            latency: None,
+            country: None,
+            public_only: false,
+        },
+        DispatchItem {
+            raw: "socks5://9.9.9.9:1080".into(),
+            url: None,
+            latency: None,
+            country: None,
+            public_only: false,
+        },
+    ];
+    let subscribed = HashSet::from([
+        "socks4://1.2.3.4:1080".to_string(),
+        "socks5://9.9.9.9:1080".to_string(),
+    ]);
+    restrict_subscription_items(&mut items, &subscribed);
+    assert!(items[0].public_only);
+    assert!(!items[1].public_only);
+    assert!(items[2].public_only);
 }
 
 #[test]
