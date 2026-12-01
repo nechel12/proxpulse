@@ -19,6 +19,13 @@ All notable changes to ProxPulse. The format follows
   to the pool. Checks and the dispatcher pin the vetted addresses before
   connecting. The Pool API uses one snapshot for login verification and
   deciding whether to show upstream passwords.
+- Webhook change-only deliveries redact credentials from the last-sent
+  snapshot when credential sending is off, so a password is not repeated as a
+  removal.
+- The Pool API rejects a missing or malformed `Host`, and the URL guard
+  canonicalizes trailing-dot host names. SOCKS4 checks through subscription
+  entries resolve the destination under the public-address guard.
+- Update the `minimatch` and `cross-spawn` overrides to patched releases.
 - Speed tests keep subscription entries on public addresses too.
 - Proxy passwords are hidden in the tables by default; the setting still
   reveals them.

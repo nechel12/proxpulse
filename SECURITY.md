@@ -86,8 +86,10 @@ Proxied Judge requests only follow redirects within the original origin.
 New subscription entries keep a public-IP restriction in the pool; the checker
 and dispatcher dial the vetted DNS addresses. Proxy credentials are sent to
 webhooks only when explicitly enabled and only over HTTPS. The dispatchers
-and the pool API listen on loopback only, and the API refuses requests for
-other host names. Updates are verified with the minisign public key
+and the pool API listen on loopback only, and the API refuses a missing or
+malformed `Host` authority as well as other host names. Webhook change-only
+deliveries never repeat a credential from a previous delivery once credential
+sending is off. Updates are verified with the minisign public key
 embedded in the app. Release tags are protected against being moved or
 deleted and, from 0.6.0 on, signed with the SSH key in
 [`docs/proxpulse-release.pub`](docs/proxpulse-release.pub); the release

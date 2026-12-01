@@ -92,6 +92,6 @@ curl -u user:pass "http://127.0.0.1:1090/list?pool=work&format=json&limit=20"
 - Upstreams paused after a failure are left out unless nothing else matches.
 - Errors: `400` for a bad parameter, `404` for no match or an unknown pool or
   path, `405` for a method other than `GET`.
-- Requests whose `Host` is not `127.0.0.1` or `localhost` are refused, so a
-  web page cannot read the pool through DNS rebinding. A request without
-  `Host` (HTTP/1.0 scripts; browsers always send one) is answered.
+- Requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` are
+  refused, as is a missing or malformed `Host`, so a web page cannot read the
+  pool through DNS rebinding.

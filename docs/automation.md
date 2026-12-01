@@ -32,9 +32,10 @@ The **Auto** tab re-checks the pool every N minutes; each
   alive ones join it. The status shows how many each list had and how many
   were new. Entries added by a subscription are checked and routed by the
   dispatcher only through public IP addresses, with DNS validated before
-  dialing. The restriction is stored with the entry. Older pools did not
-  record where an entry came from; remove and fetch older subscription
-  entries again to apply the restriction to them.
+  dialing; for SOCKS4, which resolves the destination locally, that lookup
+  also goes through the guard. The restriction is stored with the entry.
+  Older pools did not record where an entry came from; remove and fetch older
+  subscription entries again to apply the restriction to them.
 
 With **Send after each auto-check**, the pool is POSTed to up to 10 webhooks
 as TXT, JSON, CSV, a Telegram or Discord message, or a custom template
@@ -43,9 +44,11 @@ and more; a template starting with `{` or `[` is sent as JSON). **Changes
 only** sends just the added and removed proxies, and nothing when the pool did
 not change. A scheduled delivery that hits a network error, 429 or 5xx is
 retried after 5 and 20 seconds. Credentials are stripped unless **Send
-credentials** is on, which requires an `https://` webhook. Webhooks must be
-public hosts; redirects are not followed, and a non-2xx answer is shown as an
-error.
+credentials** is on, which requires an `https://` webhook. With credentials
+off, the last-sent list is also compared and sent without them, so a
+changes-only delivery cannot repeat an earlier password as a removal.
+Webhooks must be public hosts; redirects are not followed, and a non-2xx
+answer is shown as an error.
 
 What a receiver gets (`latency_ms` is the ping, `null` when unknown):
 

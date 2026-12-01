@@ -240,7 +240,7 @@ requests and files: [docs/settings.md](docs/settings.md).
 | `Webhook error: http 4xx/5xx` | The receiver rejected the POST. Local and private hosts are blocked, and redirects are not followed. |
 | DNSBL: Spamhaus is unknown for every proxy | Your DNS is a large public resolver, which Spamhaus refuses. Another resolver (for example your provider's) gets its answers. |
 | The pool API answers `401` | The pool has a dispatcher login: send it, for example `curl -u user:pass`. |
-| The pool API answers `403` | The `Host` header is not `127.0.0.1` or `localhost`. |
+| The pool API answers `403` | The `Host` header is missing or is not `127.0.0.1`, `localhost` or `[::1]`. |
 | The pool API does not start | The port is taken, for example by a dispatcher: choose another. |
 | macOS: "the app is damaged" or "cannot be opened" | Not signed by an Apple developer: **System Settings → Privacy & Security → Open Anyway**, or `xattr -dr com.apple.quarantine /Applications/ProxPulse.app`, then open it again. |
 
