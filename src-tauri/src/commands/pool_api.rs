@@ -169,27 +169,33 @@ pub(crate) fn find_pool<'a, T>(
 }
 
 /// Only local names: a page that rebinds its own domain to 127.0.0.1 must
-/// not read the pool.
+/// not read the pool. A missing or malformed `Host` is a denial, never an
+/// allow, and the value is parsed as an authority instead of being split at
+/// the first colon.
 pub(crate) fn host_allowed(head: &str) -> bool {
     let Some(host) = header(head, "host") else {
-        return true; // HTTP/1.0 clients; browsers always send Host
+        return false;
     };
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']')
-            .next()
-            .map(|h| format!("[{h}]"))
-            .unwrap_or_default()
-    } else {
-        host.split(':').next().unwrap_or("").to_string()
+    let Ok(url) = reqwest::Url::parse(&format!("http://{host}")) else {
+        return false;
     };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "127.0.0.1" | "localhost" | "[::1]"
+        url.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
     )
 }
 
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.split("\r\n").skip(1).find_map(|line| {
+    head.split('\n').skip(1).find_map(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let (k, v) = line.split_once(':')?;
         k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
     })

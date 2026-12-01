@@ -118,7 +118,12 @@ fn only_local_host_names_are_served() {
     assert!(host_allowed(&head("[::1]:1090")));
     assert!(!host_allowed(&head("rebind.example.com:1090")));
     assert!(!host_allowed(&head("127.0.0.1.example.com")));
-    assert!(host_allowed("GET / HTTP/1.0\r\n\r\n"));
+    assert!(!host_allowed("GET / HTTP/1.0\r\n\r\n"));
+    assert!(!host_allowed(&head("127.0.0.1:1090@evil.com")));
+    assert!(!host_allowed(&head("localhost.:1090")));
+    assert!(!host_allowed(&head("127.0.0.1:1090/list")));
+    assert!(host_allowed("GET / HTTP/1.1\nHost: 127.0.0.1:1090\n\n"));
+    assert!(!host_allowed("GET / HTTP/1.1\n\n"));
 }
 
 async fn get(port: u16, request: &str) -> (String, String) {
