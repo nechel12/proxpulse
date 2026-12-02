@@ -629,6 +629,64 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn changes_only_delivery_redacts_a_credentialed_baseline() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = server.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&request).to_string());
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = s.shutdown().await;
+        });
+
+        let baseline: HashSet<String> = ["http://user:secret@1.2.3.4:8080".to_string()].into();
+        let items = vec![item("http://1.2.3.5:8080", Some(10))];
+        let now = webhook_proxies(&items, false);
+        let prior = prior_for_changes(Some(&baseline), false);
+        let changes = Changes::between(&prior, &now);
+        let client = guarded_client_builder(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        send_webhook_request(
+            &client,
+            &format!("http://127.0.0.1:{port}/hook"),
+            &opts("txt"),
+            &items,
+            Some(&changes),
+        )
+        .await
+        .unwrap();
+        let request = rx.await.unwrap();
+        assert!(request.contains("-http://1.2.3.4:8080"), "{request}");
+        assert!(!request.contains("secret"), "{request}");
+    }
+
     #[test]
     fn csv_formula_injection_guard() {
         assert_eq!(csv_cell("=1+1"), "'=1+1");
