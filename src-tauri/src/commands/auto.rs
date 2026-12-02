@@ -191,6 +191,19 @@ pub(crate) fn restrict_subscription_items(
     }
 }
 
+/// The check phase gets the same upgrade as the saved pool, so a legacy entry
+/// is restricted before its first dial rather than after the cycle.
+pub(crate) fn mark_subscribed_inputs(
+    inputs: &mut [CheckInput],
+    subscription_urls: &HashSet<String>,
+) {
+    for input in inputs {
+        if subscription_urls.contains(&input.raw) {
+            input.public_only = true;
+        }
+    }
+}
+
 /// Whether a proxy line points into this machine or its local network. A
 /// subscription is someone else's list: its `127.0.0.1:7890` or
 /// `socks5://192.168.1.1:80` would get a connection and a request through it,
@@ -233,16 +246,17 @@ async fn fetch_subscriptions(
         .await
         .unwrap_or_default();
         let found = entries.len();
+        entries.retain(|e| !points_inside(e, default_proto));
         // Every line of a configured document is subscription-sourced, even
         // if it is already in the pool: this is what upgrades a pool file
-        // written before `publicOnly` existed.
+        // written before `publicOnly` existed. The local-address filter runs
+        // first so a subscription cannot restrict the user's own local entry.
         subscribed.extend(
             entries
                 .iter()
                 .flat_map(|entry| normalize_candidates(entry, default_proto))
                 .map(|(url, _)| url),
         );
-        entries.retain(|e| !points_inside(e, default_proto));
         let room = SUBSCRIPTION_NEW_MAX.saturating_sub(fresh.len());
         let added = new_entries(entries, default_proto, known, room);
         results.push(SubscriptionResult {
@@ -575,13 +589,7 @@ async fn run_auto_cycle(app: &tauri::AppHandle, pool: &str) -> AutoOutcome {
         );
         fresh = new.iter().cloned().collect();
         subscribed = all;
-        // Upgrade entries saved before the flag existed before this cycle
-        // checks them, not only when the pool is next saved.
-        for input in &mut urls {
-            if subscribed.contains(&input.raw) {
-                input.public_only = true;
-            }
-        }
+        mark_subscribed_inputs(&mut urls, &subscribed);
         urls.extend(new.into_iter().map(|raw| CheckInput {
             raw,
             public_only: true,

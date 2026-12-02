@@ -1,5 +1,5 @@
 use crate::commands::auto::*;
-use crate::commands::check::{dead_result, CheckConfig};
+use crate::commands::check::{dead_result, CheckConfig, CheckInput};
 use crate::commands::dispatch::{DispatchItem, DispatchPoolItem, MAIN_POOL};
 use crate::ProxyResult;
 use std::collections::{HashMap, HashSet};
@@ -219,6 +219,24 @@ fn subscription_urls_upgrade_legacy_entries() {
     assert!(items[0].public_only);
     assert!(!items[1].public_only);
     assert!(items[2].public_only);
+}
+
+#[test]
+fn subscribed_urls_mark_legacy_inputs_before_the_check() {
+    let mut inputs = vec![
+        CheckInput {
+            raw: "socks4://1.2.3.4:1080".into(),
+            public_only: false,
+        },
+        CheckInput {
+            raw: "http://5.6.7.8:8080".into(),
+            public_only: false,
+        },
+    ];
+    let subscribed = HashSet::from(["socks4://1.2.3.4:1080".to_string()]);
+    mark_subscribed_inputs(&mut inputs, &subscribed);
+    assert!(inputs[0].public_only);
+    assert!(!inputs[1].public_only);
 }
 
 #[test]
