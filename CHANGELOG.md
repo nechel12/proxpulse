@@ -27,7 +27,8 @@ All notable changes to ProxPulse. The format follows
   entries resolve the destination under the public-address guard.
 - On each scheduled check, pool entries still listed by a configured
   subscription are marked public-only automatically, upgrading pools saved
-  before the field existed.
+  before the field existed. A subscription listing the exact URL of a local
+  manual entry no longer marks that entry restricted.
 - Update the `minimatch` and `cross-spawn` overrides to patched releases.
 - Speed tests keep subscription entries on public addresses too.
 - Proxy passwords are hidden in the tables by default; the setting still

@@ -39,7 +39,10 @@ The **Auto** tab re-checks the pool every N minutes; each
   first check. Remove an entry and fetch it again only when its subscription
   has been removed; such an entry can no longer be re-obtained. SOCKS5-style
   proxies resolve the destination themselves, so the subscription's proxy
-  sees every destination hostname; that is inherent to the protocol.
+  sees every destination hostname; that is inherent to the protocol. A pool
+  saved before the field existed is migrated on the first check, including
+  **Check now**; if the schedule is off, run a check once after upgrading.
+  Until then those entries keep the previous behaviour.
 
 With **Send after each auto-check**, the pool is POSTed to up to 10 webhooks
 as TXT, JSON, CSV, a Telegram or Discord message, or a custom template

@@ -83,6 +83,9 @@ redirects, and every redirect of a URL import is checked like the original URL,
 so none can be pointed at local services. The check target and your own judge
 must be public: `localhost`, private and LAN addresses are rejected.
 Proxied Judge requests only follow redirects within the original origin.
+For an ordinary check target the checked proxy follows redirects; the app
+only dials the proxy (SOCKS4 resolves the target name locally once), so a
+redirect cannot make the app connect to its destination.
 New subscription entries keep a public-IP restriction in the pool; the checker
 and dispatcher dial the vetted DNS addresses. Proxy credentials are sent to
 webhooks only when explicitly enabled and only over HTTPS. The dispatchers
